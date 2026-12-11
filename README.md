@@ -20,8 +20,9 @@ make fmt-check
 make check
 ```
 
-`make build` writes `build/rhaf-portal-operator`. `make test` runs Go tests and
-`go vet`. To check against a running Core, see [Verify the lifecycle API](#verify-the-lifecycle-api).
+`make build` writes `build/rhaf-portal-operator` and `build/rhaf-portal-cli`.
+`make test` runs Go tests and `go vet`. To check against a running Core, see
+[Verify the lifecycle API](#verify-the-lifecycle-api).
 
 Generate the API artifacts after changing API files or types:
 
@@ -309,13 +310,66 @@ another declaration’s forward. A different namespace base produces an
 `ImmutableNamespaceBase` condition reason and the operator skips replacement.
 Endpoint deletion cleanup and periodic status refresh are tracked separately.
 
+## CLI for Portal Core
+
 ### Verify the lifecycle API
 
 The operator uses the
 [Core lifecycle contract](https://github.com/rhaf-ai/rhaf-portal-core/blob/05ba96e38b7873af60ded48584f2bcecfeb750dd/crates/rhaf-api/openapi.json).
-The Go tests simulate its responses. To test create, read, and replacement
-against a real implementation, start a disposable Core instance with the
-lifecycle routes enabled. Provide an MCP endpoint that Core can reach:
+Build the manual test CLI with `make build`. Use a disposable Core deployment
+with the lifecycle routes enabled and two MCP endpoints that Core can reach.
+
+If the disposable deployment has a management ingress, set `core_url` to
+its HTTPS URL. Use the management hostname from
+`spec.management.ingress.hosts`. The CLI verifies the server certificate by
+default.
+
+```bash
+core_url=https://core-management.example.com
+./build/rhaf-portal-cli --core-url "$core_url" list
+```
+
+If the ingress uses an untrusted certificate, trust its CA or add
+`--insecure` to the command for disposable testing. This option disables
+server certificate verification for that command.
+
+If the deployment has no management ingress, use a port-forward. Replace
+`rhaf-system` with the namespace of the disposable deployment and run this
+command in a dedicated terminal.
+
+```bash
+kubectl -n rhaf-system port-forward svc/rhaf-core-management 18080:management
+```
+
+If you use the port-forward, set `core_url=http://127.0.0.1:18080` in the
+terminal where you run the CLI. Replace the two MCP URLs below with your
+endpoints. Keep the same namespace base during replacement.
+The CLI reads the current forward and carries its user labels and credential
+bindings into the replacement. Run the walkthrough without concurrent writes
+to the same forward.
+
+You can place flags before or after the command or forward name. Keep the
+command before the forward name.
+
+```bash
+./build/rhaf-portal-cli create demo --core-url "$core_url" \
+  --address http://mcp-fixture:8080/mcp --namespace-base demo
+./build/rhaf-portal-cli --core-url "$core_url" list
+./build/rhaf-portal-cli get demo --core-url "$core_url"
+./build/rhaf-portal-cli replace demo --core-url "$core_url" \
+  --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
+```
+
+`list` shows forward names and lifecycle states, including namespace-only
+reservations. Use `get` to inspect a reservation before it has an MCP address.
+`get` and `replace` exit with code 3 when they confirm absence. Request or output
+failures exit with code 1, and invalid arguments exit with code 2. Run
+`./build/rhaf-portal-cli --help` for examples. Discard the Core instance and its
+data after the walkthrough.
+
+The Go tests simulate Core responses. To run the lifecycle integration test
+against a disposable Core instance, provide its management URL and an MCP
+endpoint that Core can reach.
 
 ```bash
 RHAF_CORE_INTEGRATION_URL=http://127.0.0.1:8080 \

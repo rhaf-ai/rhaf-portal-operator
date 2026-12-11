@@ -120,6 +120,39 @@ func New(baseURL string, httpClient *http.Client) *Client {
 	}
 }
 
+// ForwardSummary identifies a forward or namespace-only reservation in the collection.
+type ForwardSummary struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
+// List reads the forward collection, including namespace-only reservations.
+func (c *Client) List(ctx context.Context) ([]ForwardSummary, error) {
+	response, err := c.do(ctx, http.MethodGet, c.collection, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return nil, &StatusError{Method: http.MethodGet, Code: response.StatusCode}
+	}
+
+	var envelope struct {
+		Data  []ForwardSummary `json:"data"`
+		Error jsontext.Value   `json:"error"`
+	}
+	if err := jsonv2.UnmarshalRead(response.Body, &envelope); err != nil || envelope.Data == nil || envelope.Error.Kind() != 'n' {
+		return nil, errors.New("invalid Core forward collection envelope")
+	}
+	for _, entry := range envelope.Data {
+		if entry.Name == "" || !validForwardState(entry.State) {
+			return nil, errors.New("invalid name or state in Core forward collection entry")
+		}
+	}
+
+	return envelope.Data, nil
+}
+
 // Get reads a forward by name. A nil result and nil error mean confirmed absence.
 func (c *Client) Get(ctx context.Context, name string) (*Forward, error) {
 	endpoint := c.itemURL(name)
@@ -241,7 +274,7 @@ func (c *Client) request(ctx context.Context, method, endpoint, name string, sta
 		return nil, &StatusError{Method: method, Code: response.StatusCode}
 	}
 
-	forward, err := readForward(response.Body, name)
+	forward, err := readForward(response.Body, name, method == http.MethodGet)
 	if err != nil {
 		logger.Info("  response has invalid forward data", "reason", err.Error())
 
@@ -342,7 +375,7 @@ func isMissingEnvelope(body io.Reader) bool {
 	return json.Unmarshal(envelope.Error, &message) == nil && message != ""
 }
 
-func readForward(body io.Reader, name string) (*Forward, error) {
+func readForward(body io.Reader, name string, allowReservation bool) (*Forward, error) {
 	envelope, err := readEnvelope(body)
 	if err != nil {
 		return nil, err
@@ -350,21 +383,37 @@ func readForward(body io.Reader, name string) (*Forward, error) {
 	var data struct {
 		Forward
 
+		Address  *string             `json:"address"`
 		Bindings *CredentialBindings `json:"credentialBindings"`
 	}
 	if string(envelope.Error) != "null" || json.Unmarshal(envelope.Data, &data) != nil ||
-		data.Name != name || data.Address == "" || data.NamespaceBase == "" || data.RegistrationID == "" ||
+		data.Name != name || data.Address == nil || data.NamespaceBase == "" || data.RegistrationID == "" ||
 		data.Labels == nil || data.Bindings == nil {
 		return nil, errors.New("invalid forward data")
 	}
 
-	switch data.State {
-	case StateRegistering, StateActive, StateFailedRegistrationCleanup, StateDeleting, StateDeleted:
-		data.CredentialBindings = *data.Bindings
-
-		return &data.Forward, nil
-	default:
+	if !validForwardState(data.State) {
 		return nil, errors.New("invalid forward state")
+	}
+	if *data.Address == "" && (!allowReservation || !reservationState(data.State)) {
+		return nil, errors.New("forward address is empty")
+	}
+	data.Forward.Address = *data.Address
+	data.CredentialBindings = *data.Bindings
+
+	return &data.Forward, nil
+}
+
+func reservationState(state string) bool {
+	return state == StateRegistering || state == StateFailedRegistrationCleanup || state == StateDeleting
+}
+
+func validForwardState(state string) bool {
+	switch state {
+	case StateRegistering, StateActive, StateFailedRegistrationCleanup, StateDeleting, StateDeleted:
+		return true
+	default:
+		return false
 	}
 }
 
