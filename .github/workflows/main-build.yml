@@ -24,7 +24,7 @@ concurrency:
 env:
   CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
   CONTAINER_GROUP: ${{ vars.CONTAINER_GROUP }}
-  # Release and CI branches publish under their own names.
+  # Release branches publish under their own names.
   IMAGE_VERSION: ${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
 
 jobs:
@@ -49,12 +49,16 @@ jobs:
         run: make check
 
   build:
+    environment: ${{ !startsWith(github.ref_name, 'ci-') && 'publish' || '' }}
     needs: quality
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    env:
+      QUAY_USERNAME: ${{ !startsWith(github.ref_name, 'ci-') && secrets.QUAY_USERNAME || '' }}
+      QUAY_PASSWORD: ${{ !startsWith(github.ref_name, 'ci-') && secrets.QUAY_PASSWORD || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -67,31 +71,35 @@ jobs:
       - name: Test
         run: make test
       - name: Login to container registry
+        if: env.QUAY_USERNAME != '' && env.QUAY_PASSWORD != ''
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.CONTAINER_REGISTRY }}
-          username: ${{ secrets.QUAY_USERNAME }}
-          password: ${{ secrets.QUAY_PASSWORD }}
-      - name: Build and push container image
+          username: ${{ env.QUAY_USERNAME }}
+          password: ${{ env.QUAY_PASSWORD }}
+      - name: Build container image
         run: |
-          make build-image CONTAINER_TOOL=docker PUSH=true \
+          make build-image CONTAINER_TOOL=docker PUSH="${{ env.QUAY_USERNAME != '' && env.QUAY_PASSWORD != '' }}" \
             IMAGE_TAG="${CONTAINER_REGISTRY}/${CONTAINER_GROUP}/rhaf-portal-operator:${IMAGE_VERSION}"
 
   create-manifests:
+    environment: ${{ !startsWith(github.ref_name, 'ci-') && 'publish' || '' }}
     name: Publish multi-architecture container manifest
     needs: build
     runs-on: ubuntu-latest
     env:
-      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
-      QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+      QUAY_USERNAME: ${{ !startsWith(github.ref_name, 'ci-') && secrets.QUAY_USERNAME || '' }}
+      QUAY_PASSWORD: ${{ !startsWith(github.ref_name, 'ci-') && secrets.QUAY_PASSWORD || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Login to container registry
+        if: env.QUAY_USERNAME != '' && env.QUAY_PASSWORD != ''
         run: |
           printf '%s' "$QUAY_PASSWORD" | podman login \
             --username "$QUAY_USERNAME" --password-stdin \
             "$CONTAINER_REGISTRY"
       - name: Create and push multi-architecture manifest
+        if: env.QUAY_USERNAME != '' && env.QUAY_PASSWORD != ''
         run: |
           make build-image-manifest \
             IMAGE_TAG="${CONTAINER_REGISTRY}/${CONTAINER_GROUP}/rhaf-portal-operator:${IMAGE_VERSION}"

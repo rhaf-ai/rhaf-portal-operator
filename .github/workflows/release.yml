@@ -70,6 +70,7 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   build:
+    environment: publish
     name: Build (${{ matrix.platform }})
     needs: setup
     runs-on: ${{ matrix.os }}
@@ -125,6 +126,7 @@ jobs:
             IMAGE_TAG="${CONTAINER_REGISTRY}/${CONTAINER_GROUP}/rhaf-portal-operator:${VERSION}"
 
   create-manifests:
+    environment: publish
     name: Publish multi-architecture container manifest
     needs: [setup, build]
     runs-on: ubuntu-latest
