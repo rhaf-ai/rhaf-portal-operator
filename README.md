@@ -571,7 +571,7 @@ installation bundle is tracked in issue #8.
 - `release`: publish versioned archives and images from a version tag or manual run.
 
 Container publication uses organization variables `CONTAINER_REGISTRY` and
-`CONTAINER_GROUP`, plus secrets `QUAY_USERNAME` and `QUAY_PASSWORD`. Configure all
+`CONTAINER_GROUP`, plus `publish` environment secrets `QUAY_USERNAME` and `QUAY_PASSWORD`. Configure all
 four before running a publishing workflow. GitHub releases use the workflow's
 `GITHUB_TOKEN`. Release publication waits for container manifests.
 
