@@ -103,13 +103,14 @@ jobs:
     needs: [setup, build]
     runs-on: ubuntu-latest
     env:
-      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
-      QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
       VERSION: ${{ needs.setup.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Login to container registry
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
         run: |
           printf '%s' "$QUAY_PASSWORD" | podman login \
             --username "$QUAY_USERNAME" --password-stdin \
