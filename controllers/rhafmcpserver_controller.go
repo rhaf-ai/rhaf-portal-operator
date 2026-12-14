@@ -42,7 +42,10 @@ func (r *RHAFMCPServerReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if err := reconcileResourceMetadata(ctx, r.Client, server); err != nil || !server.DeletionTimestamp.IsZero() {
+	if !server.DeletionTimestamp.IsZero() {
+		return r.finalizeRegistration(ctx, server)
+	}
+	if err := reconcileResourceMetadata(ctx, r.Client, server); err != nil {
 		return ctrl.Result{}, err
 	}
 

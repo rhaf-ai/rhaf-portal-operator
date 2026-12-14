@@ -99,6 +99,23 @@ spec:
           status:
             description: RHAFMCPServerStatus defines the observed state of RHAFMCPServer.
             properties:
+              cleanupRegistration:
+                description: |-
+                  CleanupRegistration identifies the owned Core registration selected for deletion.
+                  It lets the controller resume cleanup after Core removes the forward's labels.
+                properties:
+                  coreUID:
+                    description: |-
+                      UID is a type that holds unique ID values, including UUIDs.  Because we
+                      don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                      intent and helps make sure that UIDs and names do not get conflated.
+                    type: string
+                  registrationId:
+                    type: string
+                required:
+                - coreUID
+                - registrationId
+                type: object
               conditions:
                 description: |-
                   Conditions report configuration validity, registration, freshness, upstream

@@ -17,11 +17,7 @@ const finalizerName = "rhaf.ai.redhat.com/finalizer"
 // reconcileResourceMetadata applies common labels and the finalizer in a single update.
 func reconcileResourceMetadata(ctx context.Context, kubeClient client.Client, object client.Object) error {
 	if !object.GetDeletionTimestamp().IsZero() {
-		if controllerutil.RemoveFinalizer(object, finalizerName) {
-			return kubeClient.Update(ctx, object)
-		}
-
-		return nil
+		return removeResourceFinalizer(ctx, kubeClient, object)
 	}
 
 	desired := labels.Merge(object.GetLabels(), OperatorLabels())
@@ -32,4 +28,12 @@ func reconcileResourceMetadata(ctx context.Context, kubeClient client.Client, ob
 	object.SetLabels(desired)
 
 	return kubeClient.Update(ctx, object)
+}
+
+func removeResourceFinalizer(ctx context.Context, kubeClient client.Client, object client.Object) error {
+	if controllerutil.RemoveFinalizer(object, finalizerName) {
+		return kubeClient.Update(ctx, object)
+	}
+
+	return nil
 }

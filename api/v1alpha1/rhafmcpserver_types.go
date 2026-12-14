@@ -3,7 +3,13 @@
 
 package v1alpha1
 
-import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// ConditionDeletionPending reports why the endpoint finalizer is waiting.
+const ConditionDeletionPending = "DeletionPending"
 
 // NamespaceBasePattern is the validation expression for NamespaceBase.
 const NamespaceBasePattern = `^[a-z0-9](?:[a-z0-9-]{0,49}[a-z0-9])?$`
@@ -59,12 +65,23 @@ type RHAFMCPServerStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// CleanupRegistration identifies the owned Core registration selected for deletion.
+	// It lets the controller resume cleanup after Core removes the forward's labels.
+	// +optional
+	CleanupRegistration *CleanupRegistration `json:"cleanupRegistration,omitempty"`
+
 	// Conditions report configuration validity, registration, freshness, upstream
 	// availability, presentation readiness, and (when configured) OLS state.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// CleanupRegistration identifies a registration lifetime in one Core installation.
+type CleanupRegistration struct {
+	CoreUID        types.UID `json:"coreUID"`
+	RegistrationID string    `json:"registrationId"`
 }
 
 // +kubebuilder:object:root=true

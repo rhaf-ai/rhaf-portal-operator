@@ -30,8 +30,8 @@ const (
 	reasonReplacementFailed      = "ReplacementFailed"
 )
 
-func desiredForward(server *rhafv1alpha1.RHAFMCPServer, core *rhafv1alpha1.RHAFPortalCore) (rhaf.ForwardRequest, error) {
-	labels := map[string]string{
+func forwardOwnerLabels(server *rhafv1alpha1.RHAFMCPServer, core *rhafv1alpha1.RHAFPortalCore) map[string]string {
+	return map[string]string{
 		operatorLabelPrefix + "core-uid":         string(core.UID),
 		operatorLabelPrefix + "source-uid":       string(server.UID),
 		operatorLabelPrefix + "source-kind":      "RHAFMCPServer",
@@ -39,6 +39,10 @@ func desiredForward(server *rhafv1alpha1.RHAFMCPServer, core *rhafv1alpha1.RHAFP
 		operatorLabelPrefix + "source-name":      server.Name,
 		operatorLabelPrefix + "strategy":         "explicit",
 	}
+}
+
+func desiredForward(server *rhafv1alpha1.RHAFMCPServer, core *rhafv1alpha1.RHAFPortalCore) (rhaf.ForwardRequest, error) {
+	labels := forwardOwnerLabels(server, core)
 	for key, value := range server.Spec.Labels {
 		if strings.HasPrefix(key, operatorLabelPrefix) || strings.HasPrefix(key, coreLabelPrefix) {
 			return rhaf.ForwardRequest{}, errors.New("spec.labels includes a reserved label prefix")
