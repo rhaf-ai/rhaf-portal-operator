@@ -172,6 +172,8 @@ func TestMCPServerLifecycle(t *testing.T) {
 			}
 			mutateService(service, core, managementPortName, managementPort(core))
 
+			kubeClient := fake.NewClientBuilder().WithScheme(coreTestScheme(t)).
+				WithObjects(server, core, service).WithStatusSubresource(server).Build()
 			var calls []string
 			httpClient := &http.Client{Transport: lifecycleRoundTripper(func(r *http.Request) (*http.Response, error) {
 				index := len(calls)
@@ -188,6 +190,13 @@ func TestMCPServerLifecycle(t *testing.T) {
 					t.Fatalf("Core request %d = %s %s, want %s %s", index, r.Method, r.URL, expected.method, path)
 				}
 				if r.Method != http.MethodGet {
+					saved := &rhafv1alpha1.RHAFMCPServer{}
+					if err := kubeClient.Get(r.Context(), client.ObjectKeyFromObject(server), saved); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(saved.Finalizers, finalizerName) {
+						t.Fatal("sent a registration request before persisting the finalizer")
+					}
 					var submitted rhaf.ForwardRequest
 					if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
 						t.Fatalf("decode request: %v", err)
@@ -206,8 +215,6 @@ func TestMCPServerLifecycle(t *testing.T) {
 					Header: http.Header{"Content-Type": {"application/json"}},
 				}, nil
 			})}
-			kubeClient := fake.NewClientBuilder().WithScheme(coreTestScheme(t)).
-				WithObjects(server, core, service).WithStatusSubresource(server).Build()
 			controller := &RHAFMCPServerReconciler{
 				Client: kubeClient, APIReader: kubeClient, WorkloadNamespace: service.Namespace, HTTPClient: httpClient,
 			}

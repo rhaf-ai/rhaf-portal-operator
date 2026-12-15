@@ -308,7 +308,14 @@ and source labels even if the forward was registered manually or by another
 declaration. Use distinct names across Kubernetes namespaces to avoid replacing
 another declaration’s forward. A different namespace base produces an
 `ImmutableNamespaceBase` condition reason and the operator skips replacement.
-Endpoint deletion cleanup and periodic status refresh are tracked separately.
+
+When you delete an `RHAFMCPServer`, the operator asks Core to clean up the
+forward that belongs to it. The resource stays in deletion until Core confirms
+that cleanup is complete or that the forward is absent. Read the
+`DeletionPending` condition when Core is unavailable, reports an error, or
+still has cleanup to do. The operator retries without a deadline for removing
+the finalizer. Endpoint deletion preserves product workloads, Secrets, and
+PVCs. Lightspeed cleanup is independent.
 
 ## CLI for Portal Core
 
