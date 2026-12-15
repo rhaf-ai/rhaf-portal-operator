@@ -16,6 +16,7 @@ func TestNewLogger(t *testing.T) {
 		name      string
 		env       map[string]string
 		wantDebug bool
+		wantTrace string
 		wantJSON  bool
 		wantError string
 	}{
@@ -23,7 +24,12 @@ func TestNewLogger(t *testing.T) {
 		{name: "explicit info console", env: map[string]string{"LOG_LEVEL": "info", "LOG_FORMAT": "console"}},
 		{name: "debug", env: map[string]string{"LOG_LEVEL": "debug"}, wantDebug: true},
 		{name: "json", env: map[string]string{"LOG_FORMAT": "json"}, wantJSON: true},
-		{name: "invalid level", env: map[string]string{"LOG_LEVEL": "trace"}, wantError: "LOG_LEVEL"},
+		{name: "trace console", env: map[string]string{"LOG_LEVEL": "trace"}, wantDebug: true, wantTrace: "\tTRACE\t"},
+		{
+			name: "trace json", env: map[string]string{"LOG_LEVEL": "trace", "LOG_FORMAT": "json"},
+			wantDebug: true, wantTrace: `"level":"trace"`, wantJSON: true,
+		},
+		{name: "invalid level", env: map[string]string{"LOG_LEVEL": "verbose"}, wantError: "LOG_LEVEL"},
 		{name: "level is case-sensitive", env: map[string]string{"LOG_LEVEL": "DEBUG"}, wantError: "LOG_LEVEL"},
 		{name: "invalid format", env: map[string]string{"LOG_FORMAT": "text"}, wantError: "LOG_FORMAT"},
 	} {
@@ -42,6 +48,7 @@ func TestNewLogger(t *testing.T) {
 
 			logger.Info("info entry", "forward", "kafka-dev-mcp", "duration", 14*time.Millisecond)
 			logger.V(1).Info("debug entry")
+			logger.V(2).Info("trace entry")
 			logger.Error(nil, "error entry")
 			output := buf.String()
 			lines := strings.Split(strings.TrimSpace(output), "\n")
@@ -51,7 +58,13 @@ func TestNewLogger(t *testing.T) {
 			}
 			wantLines := 2
 			if tc.wantDebug {
-				wantLines = 3
+				wantLines++
+			}
+			if tc.wantTrace != "" && len(lines) > 2 {
+				wantLines++
+				if traceLine := lines[2]; !strings.Contains(traceLine, "trace entry") || !strings.Contains(traceLine, tc.wantTrace) {
+					t.Errorf("trace line = %s, want level %s", traceLine, tc.wantTrace)
+				}
 			}
 			if len(lines) != wantLines {
 				t.Errorf("got %d lines, want %d without stack traces:\n%s", len(lines), wantLines, output)

@@ -304,7 +304,7 @@ func (c *Client) writeRequest(ctx context.Context, method, endpoint string, stat
 	if err != nil {
 		return nil, fmt.Errorf("encode Core lifecycle %s request: %w", method, err)
 	}
-	current, err := c.request(ctx, method, endpoint, desired.Name, status, bytes.NewReader(body), false)
+	current, err := c.request(ctx, method, endpoint, desired.Name, status, body, false)
 	if err != nil {
 		return nil, err
 	}
@@ -320,8 +320,12 @@ type forwardEnvelope struct {
 	Error json.RawMessage `json:"error"`
 }
 
-func (c *Client) do(ctx context.Context, method, endpoint string, body io.Reader) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+func (c *Client) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return nil, fmt.Errorf("build Core lifecycle %s request: %w", method, err)
 	}
@@ -332,6 +336,7 @@ func (c *Client) do(ctx context.Context, method, endpoint string, body io.Reader
 		request.GetBody = nil
 	}
 
+	traceRequest(ctx, request, body)
 	start := time.Now()
 	response, err := c.httpClient.Do(request)
 	values := []any{"method", method, "endpoint", endpoint, "duration", time.Since(start).Round(time.Millisecond)}
@@ -341,6 +346,7 @@ func (c *Client) do(ctx context.Context, method, endpoint string, body io.Reader
 		return nil, fmt.Errorf("core lifecycle %s request failed: %w", method, err)
 	}
 	loggerFrom(ctx).V(1).Info("Received Core lifecycle response", append(values, "statusCode", response.StatusCode)...)
+	traceResponse(ctx, method, endpoint, response)
 
 	return response, nil
 }
@@ -375,7 +381,7 @@ func envelopeErrorMessage(envelope forwardEnvelope) string {
 	return message
 }
 
-func (c *Client) request(ctx context.Context, method, endpoint, name string, status int, body io.Reader, forDeletion bool) (*Forward, error) {
+func (c *Client) request(ctx context.Context, method, endpoint, name string, status int, body []byte, forDeletion bool) (*Forward, error) {
 	response, err := c.do(ctx, method, endpoint, body)
 	if err != nil {
 		return nil, err

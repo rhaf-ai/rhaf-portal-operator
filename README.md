@@ -245,7 +245,7 @@ them from the `logLevel` and `logFormat` values:
 
 | Variable | Helm value | Values | Default |
 |----------|------------|--------|---------|
-| `LOG_LEVEL` | `logLevel` | `info`, `debug` | `info` |
+| `LOG_LEVEL` | `logLevel` | `info`, `debug`, `trace` | `info` |
 | `LOG_FORMAT` | `logFormat` | `console`, `json` | `console` |
 
 The values are case-sensitive. The `console` format writes one human-readable
@@ -255,7 +255,8 @@ The operator writes all entries. It does not sample repeated entries.
 
 The development targets `make dev-minikube`, `make dev-openshift-local`, and
 `make deploy-openshift-local` set `logLevel=debug`. To turn on debug logs in
-another installation, add `--set logLevel=debug` to the `helm install` command. To turn on debug logs for a running operator, run:
+another installation, add `--set logLevel=debug` to the `helm install` command.
+To turn on debug logs for a running operator, run:
 
 ```bash
 kubectl set env deployment/rhaf-portal-operator --namespace rhaf-system LOG_LEVEL=debug
@@ -274,9 +275,37 @@ endpoint, and the duration:
   returns one.
 - At `debug` level: forward reads, collection reads, absence checks, and the
   status code of each HTTP response.
+- At `trace` level: all `debug` entries, and the HTTP exchange. For each
+  request, the operator logs the method, URL, the headers that it sets, the
+  body, and a `curl` command that sends an equivalent request. For each
+  response, it logs the method, URL, status code, headers, and body. A
+  response body larger than 1 MiB is cut, and `bodyTruncated` is `true`.
 
-The operator does not log request headers or response bodies. It keeps only
-the first 256 bytes of a Core error message.
+At `info` and `debug` level, the operator does not log request headers or
+response bodies. It keeps only the first 256 bytes of a Core error message.
+
+> **Warning:** At `trace` level, the logs contain request and response bodies.
+> A read of the forward collection contains the forwards of all namespaces.
+> Use `trace` only to debug, and set the level back to `info` or `debug` after
+> you collect the logs.
+
+To send a logged request again, copy the value of the `curl` field. Run it in a
+shell in a pod that has `curl` and can reach the Core management Service. The
+URL uses the cluster DNS name of the Service. The command sets the same
+`User-Agent` as the operator and asks for a compressed response.
+
+At `debug` level, the operator also logs the reconcile of each
+`RHAFMCPServer` that exists:
+
+- The start of the reconcile, with the generation and whether the resource is
+  being deleted.
+- The Core management Service that the operator uses, or that the Service is
+  not ready.
+- The registration result or the cleanup result, with the condition reason.
+- The end of the reconcile, with the duration, the requeue delay, and the
+  error, if any.
+
+These entries apply to registration and to deletion.
 
 The operator's debug logs also show the Core generation being reconciled and changes
 to its Deployment, Services, data PVC, and Ingresses. For both `RHAFPortalCore`

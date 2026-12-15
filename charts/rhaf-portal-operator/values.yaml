@@ -1,7 +1,8 @@
 image: rhaf-portal-operator:dev
 imagePullPolicy: IfNotPresent
 
-# Operator log level: info or debug. Debug adds each Core lifecycle request.
+# Operator log level: info, debug, or trace. Debug adds each Core lifecycle
+# request. Trace also adds full HTTP requests and responses, with bodies.
 logLevel: info
 # Operator log format: console (human-readable) or json.
 logFormat: console

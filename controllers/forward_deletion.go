@@ -30,6 +30,7 @@ func (r *RHAFMCPServerReconciler) finalizeRegistration(ctx context.Context, serv
 
 	reason, message, err := r.deleteRegistration(ctx, server)
 	if reason == "" {
+		ctrl.LoggerFrom(ctx).V(1).Info("Core forward cleanup is complete")
 		if meta.FindStatusCondition(server.Status.Conditions, rhafv1alpha1.ConditionDeletionPending) != nil {
 			if err := r.setCleanupCondition(ctx, server, metav1.ConditionFalse, "CoreCleanupComplete", "Core confirmed forward cleanup", nil); err != nil {
 				return ctrl.Result{}, err
@@ -39,6 +40,11 @@ func (r *RHAFMCPServerReconciler) finalizeRegistration(ctx context.Context, serv
 		return ctrl.Result{}, removeResourceFinalizer(ctx, r.Client, server)
 	}
 
+	cleanupValues := []any{"result", reason, "message", message}
+	if err != nil {
+		cleanupValues = append(cleanupValues, "error", err.Error())
+	}
+	ctrl.LoggerFrom(ctx).V(1).Info("Core forward cleanup is not complete", cleanupValues...)
 	if patchErr := r.setCleanupCondition(ctx, server, metav1.ConditionTrue, reason, message, err); patchErr != nil || err != nil {
 		return ctrl.Result{}, errors.Join(err, patchErr)
 	}
@@ -66,8 +72,13 @@ func (r *RHAFMCPServerReconciler) setCleanupCondition(
 func (r *RHAFMCPServerReconciler) deleteRegistration(ctx context.Context, server *rhafv1alpha1.RHAFMCPServer) (string, string, error) {
 	core, serviceURL, err := r.readyCore(ctx)
 	if err != nil || core == nil {
+		if err == nil {
+			ctrl.LoggerFrom(ctx).V(1).Info("Core management Service is not ready")
+		}
+
 		return reasonCoreUnavailable, "Waiting for the Core management Service to become ready", err
 	}
+	ctrl.LoggerFrom(ctx).V(1).Info("Resolved the Core management Service", "core", core.Name, "serviceURL", serviceURL)
 	cleanup := server.Status.CleanupRegistration
 	if cleanup != nil && cleanup.CoreUID != core.UID {
 		return reasonDeletionConflict, "The Core management Service belongs to a different Core installation", nil

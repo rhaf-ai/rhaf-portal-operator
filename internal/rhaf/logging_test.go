@@ -10,10 +10,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os/exec"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"go.uber.org/zap/zapcore"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
@@ -214,5 +216,151 @@ func TestStatusErrorTruncatesCoreMessage(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "é") {
 		t.Errorf("Error() = %q includes the Core response body", err.Error())
+	}
+}
+
+type closeRecorder struct {
+	io.Reader
+
+	closed bool
+}
+
+func (body *closeRecorder) Close() error {
+	body.closed = true
+
+	return nil
+}
+
+func TestTraceLogsReproducibleHTTPExchange(t *testing.T) {
+	desired := ForwardRequest{
+		Name: "kafka-dev-mcp", Address: "http://kafka-mcp.kafka-dev.svc:8080/mcp", NamespaceBase: "kafka-dev",
+		Labels: map[string]string{"rhaf.portal/product-id": "kafka"}, CredentialBindings: CredentialBindings{Discovery: "kafka-token"},
+	}
+	wantBody, err := json.Marshal(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		verbosity zapcore.Level
+		wantTrace bool
+	}{
+		{name: "trace", verbosity: zapcore.Level(-traceVerbosity), wantTrace: true},
+		{name: "debug", verbosity: zapcore.DebugLevel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body *closeRecorder
+			transport := lifecycleTransport(func(*http.Request) (*http.Response, error) {
+				body = &closeRecorder{Reader: strings.NewReader(activeForward)}
+				return &http.Response{
+					StatusCode: http.StatusCreated, Header: http.Header{"Content-Type": {"application/json"}}, Body: body,
+				}, nil
+			})
+			var buf bytes.Buffer
+			logger := zap.New(zap.WriteTo(&buf), zap.JSONEncoder(), zap.Level(tc.verbosity))
+			ctx := ctrl.LoggerInto(t.Context(), logger)
+
+			if err := New("http://core.test", &http.Client{Transport: transport}).Create(ctx, desired); err != nil {
+				t.Fatalf("Create after tracing the response = %v", err)
+			}
+			if !body.closed {
+				t.Error("the original response body was not closed")
+			}
+			if strings.Contains(buf.String(), "Core HTTP") != tc.wantTrace {
+				t.Fatalf("trace entries present = %t, want %t:\n%s", !tc.wantTrace, tc.wantTrace, buf.String())
+			}
+			if !tc.wantTrace {
+				return
+			}
+
+			var request, response map[string]any
+			for line := range strings.Lines(buf.String()) {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatal(err)
+				}
+				switch entry["msg"] {
+				case "Sending Core HTTP request":
+					request = entry
+				case "Received Core HTTP response":
+					response = entry
+				}
+			}
+			wantCurl := "curl -sS -i --compressed -A 'Go-http-client/1.1' -X POST -H 'Accept: application/json' -H 'Content-Type: application/json' --data-raw '" +
+				string(wantBody) + "' 'http://core.test/api/rhaf/v1/forwards'"
+			if request["curl"] != wantCurl || request["body"] != string(wantBody) {
+				t.Errorf("request entry = %v, want curl %s", request, wantCurl)
+			}
+			if response["body"] != activeForward || response["statusCode"] != float64(http.StatusCreated) || response["headers"] == nil ||
+				response["method"] != http.MethodPost || response["bodyTruncated"] != false {
+				t.Errorf("response entry = %v, want the full response", response)
+			}
+		})
+	}
+}
+
+type lifecycleTransport func(*http.Request) (*http.Response, error)
+
+func (fn lifecycleTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func TestShellQuoteRoundTrips(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not available")
+	}
+	value := `{"labels":{"owner":"o'brien"},"cmd":"$(id) ` + "`id`" + ` \n"}`
+	output, err := exec.CommandContext(t.Context(), shell, "-c", "printf %s "+shellQuote(value)).Output()
+	if err != nil || string(output) != value {
+		t.Errorf("sh printed %q, %v; want %q", output, err, value)
+	}
+}
+
+// Trace reads the response body before the client does. The client must still
+// see the same bytes: the size limit and the Core error message still apply.
+func TestTraceKeepsResponseLimitsAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		status        int
+		body          string
+		wantCoreError string
+		wantTruncated bool
+	}{
+		{name: "oversize body", status: http.StatusOK, body: activeForward + strings.Repeat(" ", maxResponseSize), wantTruncated: true},
+		{name: "conflict", status: http.StatusConflict, body: `{"data":null,"error":"namespace base is taken"}`, wantCoreError: "namespace base is taken"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := handlerTransport(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			var buf bytes.Buffer
+			ctx := ctrl.LoggerInto(t.Context(), zap.New(zap.WriteTo(&buf), zap.JSONEncoder(), zap.Level(zapcore.Level(-traceVerbosity))))
+			_, err := New("http://core.test", &http.Client{Transport: transport}).Get(ctx, "kafka-dev-mcp")
+			if err == nil {
+				t.Fatal("Get succeeded, want an error")
+			}
+			if statusError, ok := errors.AsType[*StatusError](err); ok != (tc.wantCoreError != "") ||
+				ok && statusError.CoreError != tc.wantCoreError {
+				t.Errorf("Get error = %#v, want Core error %q", err, tc.wantCoreError)
+			}
+
+			var response map[string]any
+			for line := range strings.Lines(buf.String()) {
+				var entry map[string]any
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatal(err)
+				}
+				if entry["msg"] == "Received Core HTTP response" {
+					response = entry
+				}
+			}
+			body, _ := response["body"].(string)
+			if response["bodyTruncated"] != tc.wantTruncated || len(body) > maxResponseSize {
+				t.Errorf("trace entry has bodyTruncated = %v and %d body bytes, want truncated %t within the limit",
+					response["bodyTruncated"], len(body), tc.wantTruncated)
+			}
+		})
 	}
 }
