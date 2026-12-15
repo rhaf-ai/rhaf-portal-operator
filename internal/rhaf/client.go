@@ -1,8 +1,7 @@
 // Copyright 2026 The RHAF Portal Operator Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package rhaf implements the Core forward lifecycle HTTP contract from
-// rhaf-api/openapi.json at revision 05ba96e38b7873af60ded48584f2bcecfeb750dd.
+// Package rhaf implements the Core forward lifecycle and catalog HTTP APIs.
 package rhaf
 
 import (
@@ -59,8 +58,12 @@ type ForwardRequest struct {
 type Forward struct {
 	ForwardRequest
 
-	RegistrationID string `json:"registrationId"`
-	State          string `json:"state"`
+	RegistrationID        string `json:"registrationId"`
+	State                 string `json:"state"`
+	ConventionalNamespace string `json:"conventionalNamespace"`
+	ProgressiveNamespace  string `json:"progressiveNamespace"`
+	Available             *bool  `json:"available"`
+	Message               string `json:"message"`
 }
 
 // Matches reports whether the stored desired configuration equals this request.
@@ -100,6 +103,7 @@ func (e *StatusError) Error() string {
 // Client sends requests to the RHAF Core management listener.
 type Client struct {
 	collection string
+	catalog    string
 	httpClient http.Client
 }
 
@@ -117,8 +121,11 @@ func New(baseURL string, httpClient *http.Client) *Client {
 		return http.ErrUseLastResponse
 	}
 
+	baseURL = strings.TrimRight(baseURL, "/")
+
 	return &Client{
-		collection: strings.TrimRight(baseURL, "/") + forwardsPath,
+		collection: baseURL + forwardsPath,
+		catalog:    baseURL + "/api/rhaf/v1/catalog",
 		httpClient: boundedClient,
 	}
 }
@@ -132,7 +139,7 @@ type ForwardSummary struct {
 // List reads the forward collection, including namespace-only reservations.
 func (c *Client) List(ctx context.Context) ([]ForwardSummary, error) {
 	start := time.Now()
-	forwards, err := c.list(ctx)
+	forwards, err := list(ctx, c, func(entry ForwardSummary) ForwardSummary { return entry })
 	values := []any{"method", http.MethodGet, "endpoint", c.collection}
 	if err == nil {
 		values = append(values, "count", len(forwards))
@@ -142,7 +149,14 @@ func (c *Client) List(ctx context.Context) ([]ForwardSummary, error) {
 	return forwards, err
 }
 
-func (c *Client) list(ctx context.Context) ([]ForwardSummary, error) {
+// ListVerbose reads full forward records, including namespace-only reservations.
+func (c *Client) ListVerbose(ctx context.Context) ([]Forward, error) {
+	return list(ctx, c, func(entry Forward) ForwardSummary {
+		return ForwardSummary{Name: entry.Name, State: entry.State}
+	})
+}
+
+func list[T any](ctx context.Context, c *Client, summary func(T) ForwardSummary) ([]T, error) {
 	response, err := c.do(ctx, http.MethodGet, c.collection, nil)
 	if err != nil {
 		return nil, err
@@ -153,13 +167,14 @@ func (c *Client) list(ctx context.Context) ([]ForwardSummary, error) {
 	}
 
 	var envelope struct {
-		Data  []ForwardSummary `json:"data"`
-		Error jsontext.Value   `json:"error"`
+		Data  []T            `json:"data"`
+		Error jsontext.Value `json:"error"`
 	}
 	if err := jsonv2.UnmarshalRead(response.Body, &envelope); err != nil || envelope.Data == nil || envelope.Error.Kind() != 'n' {
 		return nil, errors.New("invalid Core forward collection envelope")
 	}
-	for _, entry := range envelope.Data {
+	for _, item := range envelope.Data {
+		entry := summary(item)
 		if entry.Name == "" || !validForwardState(entry.State) {
 			return nil, errors.New("invalid name or state in Core forward collection entry")
 		}
@@ -215,8 +230,9 @@ func (c *Client) Replace(ctx context.Context, desired ForwardRequest) error {
 
 // Delete requests cleanup by name and reports whether Core confirmed completion
 // for the observed registration. Core's DELETE API does not enforce a registration
-// ID precondition.
-func (c *Client) Delete(ctx context.Context, current *Forward) (bool, error) {
+// ID precondition. Optional callbacks run only if the DELETE returned a 404
+// and the collection confirmed absence.
+func (c *Client) Delete(ctx context.Context, current *Forward, onAbsent ...func()) (bool, error) {
 	if current == nil || current.Name == "" || current.RegistrationID == "" || current.NamespaceBase == "" {
 		return false, errors.New("delete requires an observed Core forward identity")
 	}
@@ -227,6 +243,9 @@ func (c *Client) Delete(ctx context.Context, current *Forward) (bool, error) {
 	switch {
 	case absent:
 		success = "Core forward is already absent"
+		for _, notify := range onAbsent {
+			notify()
+		}
 	case completed:
 		success = "Deleted Core forward"
 	}

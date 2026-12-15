@@ -420,28 +420,46 @@ kubectl -n rhaf-system port-forward svc/rhaf-core-management 18080:management
 If you use the port-forward, set `core_url=http://127.0.0.1:18080` in the
 terminal where you run the CLI. Replace the two MCP URLs below with your
 endpoints. Keep the same namespace base during replacement.
-The CLI reads the current forward and carries its user labels and credential
-bindings into the replacement. Run the walkthrough without concurrent writes
-to the same forward.
+Replace the binding names with names that Core has loaded. Omit both binding
+flags if your endpoints do not use credentials. Run the walkthrough without
+concurrent writes to the same forward.
 
 You can place flags before or after the command or forward name. Keep the
 command before the forward name.
 
 ```bash
+./build/rhaf-portal-cli catalog --core-url "$core_url"
 ./build/rhaf-portal-cli create demo --core-url "$core_url" \
-  --address http://mcp-fixture:8080/mcp --namespace-base demo
-./build/rhaf-portal-cli --core-url "$core_url" list
-./build/rhaf-portal-cli get demo --core-url "$core_url"
+  --address http://mcp-fixture:8080/mcp --namespace-base demo \
+  --label team=portal --label stage=test \
+  --discovery-binding demo-discovery --invocation-binding demo-invocation
+./build/rhaf-portal-cli --core-url "$core_url" list --verbose
+./build/rhaf-portal-cli get demo --core-url "$core_url" --verbose
 ./build/rhaf-portal-cli replace demo --core-url "$core_url" \
-  --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
+  --address http://mcp-fixture-v2:8080/mcp --namespace-base demo \
+  --label stage=updated
+./build/rhaf-portal-cli get demo --core-url "$core_url" --verbose
+./build/rhaf-portal-cli delete demo --core-url "$core_url"
 ```
 
+`catalog` shows the catalog status (`loaded`, `absent`, or `invalid`), the
+message, and each product with its ID, display name, and links.
+
 `list` shows forward names and lifecycle states, including namespace-only
-reservations. Use `get` to inspect a reservation before it has an MCP address.
-`get` and `replace` exit with code 3 when they confirm absence. Request or output
-failures exit with code 1, and invalid arguments exit with code 2. Run
-`./build/rhaf-portal-cli --help` for examples. Discard the Core instance and its
-data after the walkthrough.
+reservations. Add `--verbose` to see the address, namespace base, availability,
+and registration ID. Use `get --verbose` to inspect all fields of one forward.
+
+For `create` and `replace`, repeat `--label KEY=VALUE` to set multiple labels.
+On replacement, the supplied labels replace all user labels. In this example,
+only `stage=updated` remains. Omit `--label` to keep all current labels.
+Each omitted binding flag keeps its current binding.
+
+`delete` exits with code 0 for completed deletion (HTTP 200) and pending cleanup
+(HTTP 202). If cleanup is pending, run `get` again to check the state.
+`get`, `replace`, and `delete` exit with code 3 when they confirm absence.
+Request or output failures exit with code 1, and invalid arguments exit with
+code 2. Run `./build/rhaf-portal-cli --help` for examples. Discard the Core
+instance and its data after the walkthrough.
 
 The Go tests simulate Core responses. To run the lifecycle integration test
 against a disposable Core instance, provide its management URL and an MCP

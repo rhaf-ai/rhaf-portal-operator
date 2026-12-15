@@ -11,9 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/spf13/pflag"
 	"k8s.io/client-go/transport"
@@ -27,11 +25,13 @@ const (
 	exitAbsent  = 3
 )
 
-const help = `Test the Portal Core forward API.
+const help = `Test the Portal Core management API.
 
 Usage:
-  rhaf-portal-cli list --core-url URL
-  rhaf-portal-cli get NAME --core-url URL
+  rhaf-portal-cli list [--verbose] --core-url URL
+  rhaf-portal-cli get NAME [--verbose] --core-url URL
+  rhaf-portal-cli delete NAME --core-url URL
+  rhaf-portal-cli catalog --core-url URL
   rhaf-portal-cli create NAME --core-url URL --address URL --namespace-base BASE
   rhaf-portal-cli replace NAME --core-url URL --address URL --namespace-base BASE
 
@@ -39,13 +39,18 @@ Usage:
 --insecure skips HTTPS certificate verification for disposable Core.
 --address is an MCP endpoint reachable from Core.
 --namespace-base is required for writes. Keep the same base when replacing.
+--verbose shows additional fields for get and list.
+Use --label KEY=VALUE (repeatable), --discovery-binding NAME and --invocation-binding NAME
+with create and replace. Replace keeps omitted settings. Labels replace the entire set.
 Place flags before or after the command or forward name.
 
 Examples:
-  rhaf-portal-cli --core-url http://127.0.0.1:18080 list
-  rhaf-portal-cli get demo --core-url http://127.0.0.1:18080
-  rhaf-portal-cli create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo
+  rhaf-portal-cli --core-url http://127.0.0.1:18080 list --verbose
+  rhaf-portal-cli get demo --verbose --core-url http://127.0.0.1:18080
+  rhaf-portal-cli create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo --label team=dev --discovery-binding reader --invocation-binding caller
   rhaf-portal-cli replace demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
+  rhaf-portal-cli delete demo --core-url http://127.0.0.1:18080
+  rhaf-portal-cli catalog --core-url http://127.0.0.1:18080
 
 Exit codes: 0 success, 1 request or output failure, 2 invalid usage, 3 forward confirmed absent.
 `
@@ -77,7 +82,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return reportFailure(stderr, command, err)
 	}
 	desired := options.forward
-	if command == "get" {
+	switch command {
+	case "get":
 		forward, err := client.Get(ctx, desired.Name)
 		if err != nil {
 			return reportFailure(stderr, command, err)
@@ -86,24 +92,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return reportAbsent(stderr, desired.Name)
 		}
 
-		_, err = fmt.Fprintf(stdout, "Name: %q\nState: %s\nAddress: %q\nNamespace base: %q\n",
-			forward.Name, forward.State, forward.Address, forward.NamespaceBase)
-
-		return reportFailure(stderr, command, err)
-	}
-
-	switch command {
+		return reportFailure(stderr, command, printForward(stdout, forward, options.verbose))
+	case "catalog":
+		err = catalog(ctx, stdout, client)
+	case "delete":
+		err = deleteForward(ctx, stdout, client, desired.Name)
 	case "list":
-		err = list(ctx, stdout, client)
+		err = list(ctx, stdout, client, options.verbose)
 	case "create":
 		err = client.Create(ctx, desired)
 	case "replace":
 		err = replace(ctx, client, desired)
-		if errors.Is(err, errForwardAbsent) {
-			return reportAbsent(stderr, desired.Name)
-		}
 	}
-	if err == nil && command != "list" {
+	if errors.Is(err, errForwardAbsent) {
+		return reportAbsent(stderr, desired.Name)
+	}
+	if err == nil && (command == "create" || command == "replace") {
 		_, err = fmt.Fprintf(stdout, "%s %q: %s\n", command, desired.Name, rhaf.StateActive)
 	}
 
@@ -129,8 +133,15 @@ func replace(ctx context.Context, client *rhaf.Client, desired rhaf.ForwardReque
 		return errForwardAbsent
 	}
 	// Core already omits its lifecycle labels from the read response.
-	desired.Labels = current.Labels
-	desired.CredentialBindings = current.CredentialBindings
+	if desired.Labels == nil {
+		desired.Labels = current.Labels
+	}
+	if desired.CredentialBindings.Discovery == "" {
+		desired.CredentialBindings.Discovery = current.CredentialBindings.Discovery
+	}
+	if desired.CredentialBindings.Invocation == "" {
+		desired.CredentialBindings.Invocation = current.CredentialBindings.Invocation
+	}
 
 	err = client.Replace(ctx, desired)
 	var status *rhaf.StatusError
@@ -160,6 +171,7 @@ type commandOptions struct {
 	command  string
 	coreURL  string
 	insecure bool
+	verbose  bool
 	forward  rhaf.ForwardRequest
 }
 
@@ -172,6 +184,10 @@ func parseArgs(args []string) (commandOptions, error) {
 	flags.BoolVar(&options.insecure, "insecure", false, "skip HTTPS certificate verification")
 	flags.StringVar(&desired.Address, "address", "", "MCP endpoint address")
 	flags.StringVar(&desired.NamespaceBase, "namespace-base", "", "namespace base")
+	flags.BoolVar(&options.verbose, "verbose", false, "show additional fields")
+	labels := flags.StringArray("label", nil, "forward label KEY=VALUE")
+	flags.StringVar(&desired.CredentialBindings.Discovery, "discovery-binding", "", "discovery binding name")
+	flags.StringVar(&desired.CredentialBindings.Invocation, "invocation-binding", "", "invocation binding name")
 	if err := flags.Parse(args); err != nil {
 		return options, err
 	}
@@ -185,18 +201,27 @@ func parseArgs(args []string) (commandOptions, error) {
 		if strings.TrimSpace(desired.Address) == "" || strings.TrimSpace(desired.NamespaceBase) == "" {
 			return options, errors.New("specify both --address and --namespace-base")
 		}
-	case "list", "get":
-		if flags.Changed("address") || flags.Changed("namespace-base") {
-			return options, errors.New("--address and --namespace-base are only valid for create and replace")
+		if err := parseWriteFlags(flags, desired, *labels); err != nil {
+			return options, err
+		}
+	case "list", "get", "delete", "catalog":
+		for _, name := range []string{"address", "namespace-base", "label", "discovery-binding", "invocation-binding"} {
+			if flags.Changed(name) {
+				return options, fmt.Errorf("--%s is only valid for create and replace", name)
+			}
 		}
 	default:
 		return options, fmt.Errorf("unknown command %q", options.command)
 	}
 
+	if flags.Changed("verbose") && options.command != "get" && options.command != "list" {
+		return options, errors.New("--verbose is only valid for get and list")
+	}
+	collection := options.command == "list" || options.command == "catalog"
 	switch {
-	case options.command == "list" && flags.NArg() != 1:
-		return options, errors.New("list takes no forward name")
-	case options.command != "list" && (flags.NArg() != 2 || flags.Arg(1) == ""):
+	case collection && flags.NArg() != 1:
+		return options, fmt.Errorf("%s takes no forward name", options.command)
+	case !collection && (flags.NArg() != 2 || flags.Arg(1) == ""):
 		return options, errors.New("specify one forward name")
 	}
 	desired.Name = flags.Arg(1)
@@ -229,37 +254,22 @@ func newClient(options commandOptions) (*rhaf.Client, error) {
 	return rhaf.New(options.coreURL, &http.Client{Transport: httpTransport}), nil
 }
 
-func list(ctx context.Context, stdout io.Writer, client *rhaf.Client) error {
-	forwards, err := client.List(ctx)
-	if err != nil {
-		return err
-	}
-	if len(forwards) == 0 {
-		_, err := fmt.Fprintln(stdout, "No forwards.")
-
-		return err
-	}
-	slices.SortFunc(forwards, func(a, b rhaf.ForwardSummary) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	const columnPadding = 2
-	table := tabwriter.NewWriter(stdout, 0, 0, columnPadding, ' ', 0)
-	_, _ = fmt.Fprintln(table, "NAME\tSTATE")
-	for _, forward := range forwards {
-		if _, err := fmt.Fprintf(table, "%q\t%s\n", forward.Name, forward.State); err != nil {
-			return err
-		}
-	}
-
-	return table.Flush()
-}
-
 func reportFailure(stderr io.Writer, command string, err error) int {
 	if err == nil {
 		return 0
 	}
-	hint := "Check --core-url and confirm the Core management listener serves the forward API."
+	hint := "Check --core-url and confirm the Core management listener serves the requested API."
 	var status *rhaf.StatusError
+	if command == "delete" && errors.As(err, &status) {
+		switch status.Code {
+		case http.StatusConflict:
+			hint = "Use get to check the forward identity and state before retrying."
+		case http.StatusInternalServerError:
+			hint = "Check Core logs and verify the forward state before retrying."
+		case http.StatusGatewayTimeout:
+			hint = "Use list and get to check whether cleanup completed before retrying."
+		}
+	}
 	if (command == "create" || command == "replace") && errors.As(err, &status) {
 		switch status.Code {
 		case http.StatusBadRequest:
@@ -275,4 +285,49 @@ func reportFailure(stderr io.Writer, command string, err error) int {
 	_, _ = fmt.Fprintf(stderr, "rhaf-portal-cli: %s failed: %v. %s\n", command, err, hint)
 
 	return exitFailure
+}
+
+func parseWriteFlags(flags *pflag.FlagSet, desired *rhaf.ForwardRequest, labels []string) error {
+	for _, name := range []string{"discovery-binding", "invocation-binding"} {
+		if flags.Changed(name) && strings.TrimSpace(flags.Lookup(name).Value.String()) == "" {
+			return fmt.Errorf("--%s requires a binding name", name)
+		}
+	}
+	if len(labels) > 0 {
+		desired.Labels = make(map[string]string, len(labels))
+	}
+	for _, label := range labels {
+		key, value, ok := strings.Cut(label, "=")
+		if !ok || strings.TrimSpace(key) == "" {
+			return errors.New("--label requires KEY=VALUE with a nonempty key")
+		}
+		desired.Labels[key] = value
+	}
+
+	return nil
+}
+
+func deleteForward(ctx context.Context, stdout io.Writer, client *rhaf.Client, name string) error {
+	current, err := client.GetForDeletion(ctx, name)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return errForwardAbsent
+	}
+	absent := false
+	completed, err := client.Delete(ctx, current, func() { absent = true })
+	if err != nil {
+		return err
+	}
+	if absent {
+		return errForwardAbsent
+	}
+	result := "accepted, cleanup pending"
+	if completed {
+		result = "deleted"
+	}
+	_, err = fmt.Fprintf(stdout, "delete %q: %s\n", name, result)
+
+	return err
 }
