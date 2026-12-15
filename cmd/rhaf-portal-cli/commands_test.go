@@ -258,3 +258,21 @@ func TestGetReportsOutputFailure(t *testing.T) {
 		t.Errorf("exit = %d, stderr = %q", code, stderr.String())
 	}
 }
+
+func TestCatalogServerError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/rhaf/v1/catalog" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"data":null,"error":"catalog read failed"}`)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"catalog", "--core-url", server.URL}, &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "catalog failed") ||
+		!strings.Contains(stderr.String(), "HTTP 500") {
+		t.Errorf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+}
