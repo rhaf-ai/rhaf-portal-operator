@@ -1,6 +1,11 @@
 image: rhaf-portal-operator:dev
 imagePullPolicy: IfNotPresent
 
+# Operator log level: info or debug. Debug adds each Core lifecycle request.
+logLevel: info
+# Operator log format: console (human-readable) or json.
+logFormat: console
+
 serviceAccount:
   create: true
   name: ""
