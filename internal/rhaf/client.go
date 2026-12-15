@@ -85,10 +85,12 @@ func (request ForwardRequest) Matches(current *Forward) bool {
 }
 
 // StatusError reports a status outside the expected lifecycle response.
-// Core response bodies are excluded from error messages.
+// Core response bodies are excluded from error messages. CoreError holds the
+// truncated Core error message for logs.
 type StatusError struct {
-	Method string
-	Code   int
+	Method    string
+	Code      int
+	CoreError string
 }
 
 func (e *StatusError) Error() string {
@@ -129,13 +131,25 @@ type ForwardSummary struct {
 
 // List reads the forward collection, including namespace-only reservations.
 func (c *Client) List(ctx context.Context) ([]ForwardSummary, error) {
+	start := time.Now()
+	forwards, err := c.list(ctx)
+	values := []any{"method", http.MethodGet, "endpoint", c.collection}
+	if err == nil {
+		values = append(values, "count", len(forwards))
+	}
+	logResult(ctx, start, err, "Read Core forward collection", "Cannot read Core forward collection", 1, values...)
+
+	return forwards, err
+}
+
+func (c *Client) list(ctx context.Context) ([]ForwardSummary, error) {
 	response, err := c.do(ctx, http.MethodGet, c.collection, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return nil, &StatusError{Method: http.MethodGet, Code: response.StatusCode}
+		return nil, newStatusError(ctx, http.MethodGet, response.StatusCode, response.Body)
 	}
 
 	var envelope struct {
@@ -166,56 +180,37 @@ func (c *Client) GetForDeletion(ctx context.Context, name string) (*Forward, err
 }
 
 func (c *Client) get(ctx context.Context, name string, forDeletion bool) (*Forward, error) {
+	start := time.Now()
 	endpoint := c.itemURL(name)
-	logger.Info(">>>>> Forward GET")
+	values := []any{"forward", name, "method", http.MethodGet, "endpoint", endpoint}
 
 	current, err := c.request(ctx, http.MethodGet, endpoint, name, http.StatusOK, nil, forDeletion)
-	if err != nil {
-		logger.Info("Core forward read failed", "reason", err.Error())
-
-		return nil, err
+	if err == nil && current == nil {
+		// Core's fallback route can return the same JSON envelope as an item 404.
+		// Verify that the lifecycle collection exists and agrees before acting on absence.
+		err = c.verifyAbsence(ctx, name)
 	}
+	success := "Core forward is absent"
 	if current != nil {
-		logger.Info("Core forward read", forwardLogValues(current)...)
-
-		return current, nil
+		success = "Read Core forward"
+		values = append(values, forwardLogValues(current)...)
 	}
-
-	// Core's fallback route can return the same JSON envelope as an item 404.
-	// Verify that the lifecycle collection exists and agrees before acting on absence.
-	logger.Info("Core forward item not found; verifying absence in the collection")
-	if err := c.verifyAbsence(ctx, name); err != nil {
-		logger.Info("Core forward absence not confirmed", "reason", err.Error())
-
+	logResult(ctx, start, err, success, "Cannot read Core forward", 1, values...)
+	if err != nil {
 		return nil, err
 	}
-	logger.Info("Core forward absence confirmed")
 
-	return nil, nil
-}
-
-// forwardLogValues returns the fields of a forward that are safe to log.
-// Credential bindings are references to bindings loaded by Core, not secrets.
-func forwardLogValues(forward *Forward) []any {
-	return []any{
-		"registrationId", forward.RegistrationID,
-		"state", forward.State,
-		"address", forward.Address,
-		"namespaceBase", forward.NamespaceBase,
-		"labels", forward.Labels,
-		"discoveryBinding", forward.CredentialBindings.Discovery,
-		"invocationBinding", forward.CredentialBindings.Invocation,
-	}
+	return current, nil
 }
 
 // Create registers a new forward. A 202 cleanup response is returned as an error.
 func (c *Client) Create(ctx context.Context, desired ForwardRequest) error {
-	return c.write(ctx, http.MethodPost, c.collection, http.StatusCreated, desired)
+	return c.write(ctx, http.MethodPost, c.collection, http.StatusCreated, desired, "Created Core forward", "Cannot create Core forward")
 }
 
 // Replace applies desired configuration to an existing forward.
 func (c *Client) Replace(ctx context.Context, desired ForwardRequest) error {
-	return c.write(ctx, http.MethodPut, c.itemURL(desired.Name), http.StatusOK, desired)
+	return c.write(ctx, http.MethodPut, c.itemURL(desired.Name), http.StatusOK, desired, "Replaced Core forward", "Cannot replace Core forward")
 }
 
 // Delete requests cleanup by name and reports whether Core confirmed completion
@@ -225,16 +220,39 @@ func (c *Client) Delete(ctx context.Context, current *Forward) (bool, error) {
 	if current == nil || current.Name == "" || current.RegistrationID == "" || current.NamespaceBase == "" {
 		return false, errors.New("delete requires an observed Core forward identity")
 	}
-	response, err := c.do(ctx, http.MethodDelete, c.itemURL(current.Name), nil)
+	start := time.Now()
+	endpoint := c.itemURL(current.Name)
+	completed, absent, err := c.delete(ctx, endpoint, current)
+	success := "Core accepted forward deletion; cleanup is pending"
+	switch {
+	case absent:
+		success = "Core forward is already absent"
+	case completed:
+		success = "Deleted Core forward"
+	}
+	logResult(ctx, start, err, success, "Cannot delete Core forward", 0,
+		"forward", current.Name, "registrationId", current.RegistrationID, "method", http.MethodDelete, "endpoint", endpoint)
+
+	return completed, err
+}
+
+// delete sends the DELETE request and reports (completed, absent). absent means
+// that Core no longer has the forward.
+func (c *Client) delete(ctx context.Context, endpoint string, current *Forward) (bool, bool, error) {
+	response, err := c.do(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = response.Body.Close() }()
 
-	if response.StatusCode == http.StatusNotFound && isMissingEnvelope(response.Body, true) {
+	if response.StatusCode == http.StatusNotFound {
+		data := readBody(ctx, response.Body)
+		if !isMissingEnvelope(ctx, bytes.NewReader(data), true) {
+			return false, false, newStatusError(ctx, http.MethodDelete, response.StatusCode, bytes.NewReader(data))
+		}
 		err := c.verifyAbsence(ctx, current.Name)
 
-		return err == nil, err
+		return err == nil, err == nil, err
 	}
 
 	var expectedState string
@@ -244,41 +262,57 @@ func (c *Client) Delete(ctx context.Context, current *Forward) (bool, error) {
 	case http.StatusAccepted:
 		expectedState = StateDeleting
 	default:
-		return false, &StatusError{Method: http.MethodDelete, Code: response.StatusCode}
+		return false, false, newStatusError(ctx, http.MethodDelete, response.StatusCode, response.Body)
 	}
 
-	forward, err := readForward(response.Body, current.Name, true)
+	forward, err := readForward(ctx, response.Body, current.Name, true)
 	if err != nil {
-		return false, fmt.Errorf("invalid Core lifecycle DELETE response: %w", err)
+		return false, false, fmt.Errorf("invalid Core lifecycle DELETE response: %w", err)
 	}
 	if forward.RegistrationID != current.RegistrationID || forward.NamespaceBase != current.NamespaceBase {
-		return false, errors.New("core lifecycle DELETE returned a different registration")
+		return false, false, errors.New("core lifecycle DELETE returned a different registration")
 	}
 	if forward.State != expectedState {
-		return false, errors.New("core lifecycle DELETE returned a state inconsistent with its status")
+		return false, false, errors.New("core lifecycle DELETE returned a state inconsistent with its status")
 	}
 
-	return forward.State == StateDeleted, nil
+	return forward.State == StateDeleted, false, nil
 }
 
 func (c *Client) itemURL(name string) string {
 	return c.collection + "/" + url.PathEscape(name)
 }
 
-func (c *Client) write(ctx context.Context, method, endpoint string, status int, desired ForwardRequest) error {
+func (c *Client) write(ctx context.Context, method, endpoint string, status int, desired ForwardRequest, success, failure string) error {
+	start := time.Now()
+	current, err := c.writeRequest(ctx, method, endpoint, status, desired)
+	values := []any{"forward", desired.Name, "method", method, "endpoint", endpoint}
+	if current != nil {
+		values = append(values, forwardLogValues(current)...)
+	}
+	if status, ok := errors.AsType[*StatusError](err); ok && status.Code == http.StatusAccepted {
+		// Core is completing lifecycle work, such as cleanup of a failed registration.
+		failure = "Core accepted the forward request; lifecycle work is pending"
+	}
+	logResult(ctx, start, err, success, failure, 0, values...)
+
+	return err
+}
+
+func (c *Client) writeRequest(ctx context.Context, method, endpoint string, status int, desired ForwardRequest) (*Forward, error) {
 	body, err := json.Marshal(desired)
 	if err != nil {
-		return fmt.Errorf("encode Core lifecycle %s request: %w", method, err)
+		return nil, fmt.Errorf("encode Core lifecycle %s request: %w", method, err)
 	}
-	current, err := c.request(ctx, method, endpoint, desired.Name, status, bytes.NewReader(body), false)
+	current, err := c.request(ctx, method, endpoint, desired.Name, status, body, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if current.State != StateActive || !desired.Matches(current) {
-		return fmt.Errorf("core lifecycle %s response did not confirm the desired active registration", method)
+		return current, fmt.Errorf("core lifecycle %s response did not confirm the desired active registration", method)
 	}
 
-	return nil
+	return current, nil
 }
 
 type forwardEnvelope struct {
@@ -286,8 +320,12 @@ type forwardEnvelope struct {
 	Error json.RawMessage `json:"error"`
 }
 
-func (c *Client) do(ctx context.Context, method, endpoint string, body io.Reader) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+func (c *Client) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return nil, fmt.Errorf("build Core lifecycle %s request: %w", method, err)
 	}
@@ -298,40 +336,73 @@ func (c *Client) do(ctx context.Context, method, endpoint string, body io.Reader
 		request.GetBody = nil
 	}
 
+	traceRequest(ctx, request, body)
+	start := time.Now()
 	response, err := c.httpClient.Do(request)
+	values := []any{"method", method, "endpoint", endpoint, "duration", time.Since(start).Round(time.Millisecond)}
 	if err != nil {
+		loggerFrom(ctx).V(1).Info("Core lifecycle request failed", append(values, "reason", err.Error())...)
+
 		return nil, fmt.Errorf("core lifecycle %s request failed: %w", method, err)
 	}
+	loggerFrom(ctx).V(1).Info("Received Core lifecycle response", append(values, "statusCode", response.StatusCode)...)
+	traceResponse(ctx, method, endpoint, response)
 
 	return response, nil
 }
 
-func (c *Client) request(ctx context.Context, method, endpoint, name string, status int, body io.Reader, forDeletion bool) (*Forward, error) {
-	logger.Info("request", "expectedStatusCode", status, "endpoint", endpoint)
+// newStatusError reads the Core error message from the body of an unexpected response.
+func newStatusError(ctx context.Context, method string, code int, body io.Reader) *StatusError {
+	statusError := &StatusError{Method: method, Code: code}
+	if envelope, err := readEnvelope(ctx, body, false); err == nil {
+		statusError.CoreError = truncate(envelopeErrorMessage(envelope))
+	}
 
+	return statusError
+}
+
+// readBody reads at most one byte more than the response size limit, so a
+// later readEnvelope call still rejects an oversize body.
+func readBody(ctx context.Context, body io.Reader) []byte {
+	data, err := io.ReadAll(io.LimitReader(body, maxResponseSize+1))
+	if err != nil {
+		loggerFrom(ctx).V(1).Info("Cannot read Core response body", "reason", err.Error(), "bytesRead", len(data))
+	}
+
+	return data
+}
+
+func envelopeErrorMessage(envelope forwardEnvelope) string {
+	var message string
+	if json.Unmarshal(envelope.Error, &message) != nil {
+		return ""
+	}
+
+	return message
+}
+
+func (c *Client) request(ctx context.Context, method, endpoint, name string, status int, body []byte, forDeletion bool) (*Forward, error) {
 	response, err := c.do(ctx, method, endpoint, body)
 	if err != nil {
-		logger.Info("Core lifecycle request failed", "reason", err.Error())
-
 		return nil, err
 	}
 	defer func() { _ = response.Body.Close() }()
 
-	logger.Info("forward response received", "statusCode", response.StatusCode, "expectedStatusCode", status)
 	if response.StatusCode != status {
-		if method == http.MethodGet && response.StatusCode == http.StatusNotFound && isMissingEnvelope(response.Body, forDeletion) {
-			logger.Info("Core lifecycle response reports a missing forward")
-
-			return nil, nil
+		var body io.Reader = response.Body
+		if method == http.MethodGet && response.StatusCode == http.StatusNotFound {
+			data := readBody(ctx, response.Body)
+			if isMissingEnvelope(ctx, bytes.NewReader(data), forDeletion) {
+				return nil, nil
+			}
+			body = bytes.NewReader(data)
 		}
 
-		return nil, &StatusError{Method: method, Code: response.StatusCode}
+		return nil, newStatusError(ctx, method, response.StatusCode, body)
 	}
 
-	forward, err := readForward(response.Body, name, forDeletion)
+	forward, err := readForward(ctx, response.Body, name, forDeletion)
 	if err != nil {
-		logger.Info("  response has invalid forward data", "reason", err.Error())
-
 		return nil, fmt.Errorf("invalid Core lifecycle %s response: %w", method, err)
 	}
 	allowEmptyAddress := method == http.MethodGet && (reservationState(forward.State) ||
@@ -339,23 +410,19 @@ func (c *Client) request(ctx context.Context, method, endpoint, name string, sta
 	if forward.Address == "" && !allowEmptyAddress {
 		return nil, fmt.Errorf("invalid Core lifecycle %s response: forward address is empty", method)
 	}
-	logger.Info("response forward read", forwardLogValues(forward)...)
 
 	return forward, nil
 }
 
 func (c *Client) verifyAbsence(ctx context.Context, name string) error {
-	logger.Info(" ===  verify absence")
-
 	response, err := c.do(ctx, http.MethodGet, c.collection, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = response.Body.Close() }()
 
-	logger.Info("    collection responded", "statusCode", response.StatusCode)
 	if response.StatusCode != http.StatusOK {
-		return &StatusError{Method: http.MethodGet, Code: response.StatusCode}
+		return newStatusError(ctx, http.MethodGet, response.StatusCode, response.Body)
 	}
 
 	decoder := jsontext.NewDecoder(response.Body)
@@ -370,7 +437,7 @@ func (c *Client) verifyAbsence(ctx context.Context, name string) error {
 		}
 		switch key.String() {
 		case "data":
-			if err := verifyCollectionNames(decoder, name); err != nil {
+			if err := verifyCollectionNames(ctx, decoder, name); err != nil {
 				return err
 			}
 			sawData = true
@@ -397,7 +464,7 @@ func (c *Client) verifyAbsence(ctx context.Context, name string) error {
 }
 
 // verifyCollectionNames consumes one entry at a time so memory use does not grow with the number of forwards.
-func verifyCollectionNames(decoder *jsontext.Decoder, name string) error {
+func verifyCollectionNames(ctx context.Context, decoder *jsontext.Decoder, name string) error {
 	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '[' {
 		return errors.New("invalid core lifecycle collection data")
 	}
@@ -418,24 +485,23 @@ func verifyCollectionNames(decoder *jsontext.Decoder, name string) error {
 		count++
 	}
 	_, err := decoder.ReadToken()
-	logger.Info("Core forward collection read", "count", count)
+	loggerFrom(ctx).V(1).Info("Read Core forward collection for an absence check", "forward", name, "count", count)
 
 	return err
 }
 
-func isMissingEnvelope(body io.Reader, forDeletion bool) bool {
-	envelope, err := readEnvelope(body, forDeletion)
+func isMissingEnvelope(ctx context.Context, body io.Reader, forDeletion bool) bool {
+	envelope, err := readEnvelope(ctx, body, forDeletion)
 	if err != nil || string(envelope.Data) != "null" {
 		return false
 	}
+	message := envelopeErrorMessage(envelope)
 
-	var message string
-
-	return json.Unmarshal(envelope.Error, &message) == nil && message != "" && (!forDeletion || message == forwardNotFound)
+	return message != "" && (!forDeletion || message == forwardNotFound)
 }
 
-func readForward(body io.Reader, name string, strict bool) (*Forward, error) {
-	envelope, err := readEnvelope(body, strict)
+func readForward(ctx context.Context, body io.Reader, name string, strict bool) (*Forward, error) {
+	envelope, err := readEnvelope(ctx, body, strict)
 	if err != nil {
 		return nil, err
 	}
@@ -473,25 +539,26 @@ func validForwardState(state string) bool {
 	}
 }
 
-func readEnvelope(body io.Reader, strict bool) (forwardEnvelope, error) {
+func readEnvelope(ctx context.Context, body io.Reader, strict bool) (forwardEnvelope, error) {
 	var envelope forwardEnvelope
+	logger := loggerFrom(ctx).V(1)
 	data, err := io.ReadAll(io.LimitReader(body, maxResponseSize+1))
 	if err != nil {
-		logger.Info("Cannot read forward response body", "reason", err.Error(), "bytesRead", len(data))
+		logger.Info("Cannot read Core response body", "reason", err.Error(), "bytesRead", len(data))
 
 		return envelope, errors.New("cannot read lifecycle response body")
 	}
 	if len(data) > maxResponseSize {
-		logger.Info("forward response body exceeds the size limit", "limitBytes", maxResponseSize)
+		logger.Info("Core response body exceeds the size limit", "limitBytes", maxResponseSize)
 
 		return envelope, errors.New("cannot read lifecycle response body")
 	}
 	if decodeLifecycleJSON(data, &envelope, strict) != nil {
-		logger.Info("forward response body is not a JSON envelope", "bytes", len(data))
+		logger.Info("Core response body is not a JSON envelope", "bytes", len(data))
 
 		return envelope, errors.New("invalid lifecycle response envelope")
 	}
-	logEnvelope(envelope, len(data))
+	logEnvelope(ctx, envelope, len(data))
 
 	return envelope, nil
 }
@@ -502,19 +569,4 @@ func decodeLifecycleJSON(data []byte, target any, strict bool) error {
 	}
 
 	return json.Unmarshal(data, target)
-}
-
-// logEnvelope logs the envelope shape and the Core error message. The data
-// payload is not logged because it can contain fields outside this contract.
-func logEnvelope(envelope forwardEnvelope, size int) {
-	values := []any{
-		"bytes", size,
-		"hasData", len(envelope.Data) > 0 && string(envelope.Data) != "null",
-		"hasError", len(envelope.Error) > 0 && string(envelope.Error) != "null",
-	}
-	var message string
-	if json.Unmarshal(envelope.Error, &message) == nil && message != "" {
-		values = append(values, "coreError", message)
-	}
-	logger.Info("  forward response envelope read", values...)
 }

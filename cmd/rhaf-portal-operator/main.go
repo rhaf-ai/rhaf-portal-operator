@@ -22,7 +22,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
@@ -38,7 +37,9 @@ func main() {
 		printIfError(errors.New("POD_NAMESPACE must contain the operator pod namespace"))
 	}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zap.Options{Development: true})))
+	logger, err := newLogger(os.Getenv, os.Stderr)
+	printIfError(err)
+	ctrl.SetLogger(logger)
 	scheme := runtime.NewScheme()
 	printIfError(clientgoscheme.AddToScheme(scheme))
 	printIfError(rhafv1alpha1.AddToScheme(scheme))

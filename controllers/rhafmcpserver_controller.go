@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"time"
 
 	rhafv1alpha1 "github.com/rhaf-ai/rhaf-portal-operator/api/v1alpha1"
 	"github.com/rhaf-ai/rhaf-portal-operator/internal/rhaf"
@@ -42,6 +43,23 @@ func (r *RHAFMCPServerReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	start := time.Now()
+	logger := ctrl.LoggerFrom(ctx).WithValues("generation", server.Generation)
+	ctx = ctrl.LoggerInto(ctx, logger)
+	logger.V(1).Info("Reconciling RHAFMCPServer", "observedGeneration", server.Status.ObservedGeneration,
+		"deleting", !server.DeletionTimestamp.IsZero())
+
+	result, err := r.reconcileServer(ctx, server)
+	values := []any{"duration", time.Since(start).Round(time.Millisecond), "requeueAfter", result.RequeueAfter}
+	if err != nil {
+		values = append(values, "error", err.Error())
+	}
+	logger.V(1).Info("Finished reconciling RHAFMCPServer", values...)
+
+	return result, err
+}
+
+func (r *RHAFMCPServerReconciler) reconcileServer(ctx context.Context, server *rhafv1alpha1.RHAFMCPServer) (ctrl.Result, error) {
 	if !server.DeletionTimestamp.IsZero() {
 		return r.finalizeRegistration(ctx, server)
 	}
@@ -50,6 +68,11 @@ func (r *RHAFMCPServerReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	}
 
 	reason, message, registrationErr := r.reconcileRegistration(ctx, server)
+	registrationValues := []any{"result", reason, "message", message}
+	if registrationErr != nil {
+		registrationValues = append(registrationValues, "error", registrationErr.Error())
+	}
+	ctrl.LoggerFrom(ctx).V(1).Info("Reconciled Core registration", registrationValues...)
 	original := server.DeepCopy()
 	conditionStatus := metav1.ConditionFalse
 	if reason == reasonRegistered {
@@ -87,13 +110,17 @@ func (r *RHAFMCPServerReconciler) SetupWithManager(manager ctrl.Manager) error {
 }
 
 func (r *RHAFMCPServerReconciler) reconcileRegistration(ctx context.Context, server *rhafv1alpha1.RHAFMCPServer) (string, string, error) {
+	logger := ctrl.LoggerFrom(ctx)
 	core, serviceURL, err := r.readyCore(ctx)
 	if err != nil {
 		return reasonCoreUnavailable, "Could not resolve the Core management Service", err
 	}
 	if core == nil {
+		logger.V(1).Info("Core management Service is not ready")
+
 		return reasonCoreUnavailable, "Waiting for the Core management Service to become ready", nil
 	}
+	logger.V(1).Info("Resolved the Core management Service", "core", core.Name, "serviceURL", serviceURL)
 	desired, err := desiredForward(server, core)
 	if err != nil {
 		return reasonInvalidDeclaration, err.Error(), err

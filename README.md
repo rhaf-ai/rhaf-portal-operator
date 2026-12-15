@@ -227,12 +227,6 @@ The `CoreAvailable` condition reports Core readiness. While Core is not ready,
 it reports the container failure reason, such as `CrashLoopBackOff`, or the
 `ReconcileError` reason when the operator cannot apply a resource.
 
-The operator's debug logs show the Core generation being reconciled and changes
-to its Deployment, Services, data PVC, and Ingresses. For both `RHAFPortalCore`
-and `RHAFMCPServer`, a change to a failure condition produces an error log
-after the status update succeeds. Expected waits and recovery appear at debug
-level. A retry with the same condition does not repeat the condition log.
-
 The operator reconciles the labels on the data PVC and retains its storage settings. When you delete
 the `RHAFPortalCore`, Kubernetes deletes the Deployment and Services. The PVC
 stays. Delete the PVC manually to remove Core data.
@@ -243,6 +237,81 @@ operator runs. Wait for the old Core Deployment, Pod, and Services to stop
 before you uninstall the old operator. Install the operator in the new
 namespace, restore the data to the `rhaf-core-data` PVC there, and recreate the
 Core resource. Copy any referenced ConfigMap to the new namespace.
+
+### Operator logs
+
+The operator reads two environment variables at startup. The Helm chart sets
+them from the `logLevel` and `logFormat` values:
+
+| Variable | Helm value | Values | Default |
+|----------|------------|--------|---------|
+| `LOG_LEVEL` | `logLevel` | `info`, `debug`, `trace` | `info` |
+| `LOG_FORMAT` | `logFormat` | `console`, `json` | `console` |
+
+The values are case-sensitive. The `console` format writes one human-readable
+line for each entry. Use `json` when a log collector parses the operator logs.
+If a value is not valid, the operator stops at startup and writes an error.
+The operator writes all entries. It does not sample repeated entries.
+
+The development targets `make dev-minikube`, `make dev-openshift-local`, and
+`make deploy-openshift-local` set `logLevel=debug`. To turn on debug logs in
+another installation, add `--set logLevel=debug` to the `helm install` command.
+To turn on debug logs for a running operator, run:
+
+```bash
+kubectl set env deployment/rhaf-portal-operator --namespace rhaf-system LOG_LEVEL=debug
+```
+
+The change restarts the operator pod. A later Helm operation applies the chart
+value again.
+
+The operator logs each call to the Core forward lifecycle API with the
+`RHAFMCPServer` that caused it, the forward name, the HTTP method, the
+endpoint, and the duration:
+
+- At `info` level: forward creation, replacement, and deletion, requests that
+  Core accepts with pending lifecycle work, and each failed lifecycle call. A
+  failure includes the HTTP status code and the Core error message, when Core
+  returns one.
+- At `debug` level: forward reads, collection reads, absence checks, and the
+  status code of each HTTP response.
+- At `trace` level: all `debug` entries, and the HTTP exchange. For each
+  request, the operator logs the method, URL, the headers that it sets, the
+  body, and a `curl` command that sends an equivalent request. For each
+  response, it logs the method, URL, status code, headers, and body. A
+  response body larger than 1 MiB is cut, and `bodyTruncated` is `true`.
+
+At `info` and `debug` level, the operator does not log request headers or
+response bodies. It keeps only the first 256 bytes of a Core error message.
+
+> **Warning:** At `trace` level, the logs contain request and response bodies.
+> A read of the forward collection contains the forwards of all namespaces.
+> Use `trace` only to debug, and set the level back to `info` or `debug` after
+> you collect the logs.
+
+To send a logged request again, copy the value of the `curl` field. Run it in a
+shell in a pod that has `curl` and can reach the Core management Service. The
+URL uses the cluster DNS name of the Service. The command sets the same
+`User-Agent` as the operator and asks for a compressed response.
+
+At `debug` level, the operator also logs the reconcile of each
+`RHAFMCPServer` that exists:
+
+- The start of the reconcile, with the generation and whether the resource is
+  being deleted.
+- The Core management Service that the operator uses, or that the Service is
+  not ready.
+- The registration result or the cleanup result, with the condition reason.
+- The end of the reconcile, with the duration, the requeue delay, and the
+  error, if any.
+
+These entries apply to registration and to deletion.
+
+The operator's debug logs also show the Core generation being reconciled and changes
+to its Deployment, Services, data PVC, and Ingresses. For both `RHAFPortalCore`
+and `RHAFMCPServer`, a change to a failure condition produces an error log
+after the status update succeeds. Expected waits and recovery appear at debug
+level. A retry with the same condition does not repeat the condition log.
 
 ### Declare an MCP endpoint
 
@@ -558,6 +627,13 @@ sets it. Use this target if you log in with a client certificate:
 
 ```bash
 make deploy-openshift-local OPENSHIFT_HELM_IMAGE=quay.io/rhaf-ai/rhaf-portal-operator:dev
+```
+
+The development targets deploy the operator with `LOG_LEVEL=debug`. To deploy
+with info logs, set `HELM_LOG_LEVEL`:
+
+```bash
+make dev-minikube HELM_LOG_LEVEL=info
 ```
 
 The development targets rebuild the image with the same tag. After the chart is

@@ -4,6 +4,7 @@
 package controllers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,8 +19,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 func TestMCPServerReportsMissingCore(t *testing.T) {
@@ -284,6 +287,57 @@ func TestMCPServerBindingCompatibility(t *testing.T) {
 			}
 			if !tt.invalid && (bindings.Discovery != "discover" || bindings.Invocation != tt.wantInvocation) {
 				t.Fatalf("got bindings %+v, want discover/%s", bindings, tt.wantInvocation)
+			}
+		})
+	}
+}
+
+func TestMCPServerReconcileLogsStartAndEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deleting bool
+		step     string
+	}{
+		{name: "registration", step: "Reconciled Core registration"},
+		{name: "deletion", deleting: true, step: "Core forward cleanup is not complete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &rhafv1alpha1.RHAFMCPServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "kafka-dev-mcp", Namespace: "kafka-dev-environment", Generation: 1},
+				Spec:       rhafv1alpha1.RHAFMCPServerSpec{Address: "http://kafka-mcp.kafka-dev.svc:8080/mcp", NamespaceBase: "kafka-dev"},
+			}
+			if tc.deleting {
+				now := metav1.Now()
+				server.DeletionTimestamp = &now
+				server.Finalizers = []string{finalizerName}
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(coreTestScheme(t)).WithObjects(server).
+				WithStatusSubresource(server).Build()
+			var buf bytes.Buffer
+			ctx := ctrl.LoggerInto(t.Context(), zap.New(zap.WriteTo(&buf), zap.UseDevMode(true), zap.JSONEncoder()))
+			reconciler := &RHAFMCPServerReconciler{Client: kubeClient, APIReader: kubeClient}
+			if _, err := reconciler.Reconcile(ctx, requestFor(server)); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+
+			var messages []string
+			for _, entry := range readEntries(t, &buf) {
+				messages = append(messages, entry.Msg)
+			}
+			want := []string{
+				"Reconciling RHAFMCPServer",
+				"Core management Service is not ready",
+				tc.step,
+				"Finished reconciling RHAFMCPServer",
+			}
+			var next int
+			for _, message := range messages {
+				if next < len(want) && message == want[next] {
+					next++
+				}
+			}
+			if next != len(want) || messages[0] != want[0] || messages[len(messages)-1] != want[len(want)-1] {
+				t.Errorf("log messages = %q, want start, %q in order, and end", messages, want)
 			}
 		})
 	}
