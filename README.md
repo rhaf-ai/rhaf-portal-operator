@@ -253,8 +253,9 @@ line for each entry. Use `json` when a log collector parses the operator logs.
 If a value is not valid, the operator stops at startup and writes an error.
 The operator writes all entries. It does not sample repeated entries.
 
-To turn on debug logs at installation, add `--set logLevel=debug` to the
-`helm install` command. To turn on debug logs for a running operator, run:
+The development targets `make dev-minikube`, `make dev-openshift-local`, and
+`make deploy-openshift-local` set `logLevel=debug`. To turn on debug logs in
+another installation, add `--set logLevel=debug` to the `helm install` command. To turn on debug logs for a running operator, run:
 
 ```bash
 kubectl set env deployment/rhaf-portal-operator --namespace rhaf-system LOG_LEVEL=debug
@@ -597,6 +598,13 @@ sets it. Use this target if you log in with a client certificate:
 
 ```bash
 make deploy-openshift-local OPENSHIFT_HELM_IMAGE=quay.io/rhaf-ai/rhaf-portal-operator:dev
+```
+
+The development targets deploy the operator with `LOG_LEVEL=debug`. To deploy
+with info logs, set `HELM_LOG_LEVEL`:
+
+```bash
+make dev-minikube HELM_LOG_LEVEL=info
 ```
 
 The development targets rebuild the image with the same tag. After the chart is

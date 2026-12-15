@@ -42,9 +42,12 @@ OC ?= oc
 # dev-openshift-local always deploys the image that image-openshift pushes.
 OPENSHIFT_BUILT_IMAGE = $(OPENSHIFT_INTERNAL_REGISTRY)/$(HELM_NAMESPACE)/rhaf-portal-operator:$(OPENSHIFT_IMAGE_TAG)
 
+# The development targets deploy the operator with debug logs. Set HELM_LOG_LEVEL=info to turn them off.
+HELM_LOG_LEVEL ?= debug
+
 # helm_deploy installs or upgrades the chart. Arguments: image, pull policy.
 helm_deploy = $(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART) --namespace $(HELM_NAMESPACE) --create-namespace \
-	--set image='$(1)' --set imagePullPolicy=$(2)
+	--set image='$(1)' --set imagePullPolicy=$(2) --set logLevel=$(HELM_LOG_LEVEL)
 # A rebuilt image with the same tag does not change the Deployment. Restart it so the pod uses the new image.
 # Argument: kubectl or oc.
 restart_operator = $(1) rollout restart deployment --namespace $(HELM_NAMESPACE) \
