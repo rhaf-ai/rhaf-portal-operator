@@ -16,6 +16,7 @@ and Core deployments.
 - **Cause**: The ConfigMap or key specified in `spec.wanakuConfig.configMapRef` does not exist
   in the operator's release namespace.
 - **Resolution**: Verify that the ConfigMap exists and contains the expected key:
+
   ```bash
   kubectl -n rhaf-system get configmap <name> -o yaml
   ```
@@ -24,9 +25,11 @@ and Core deployments.
 
 - **Cause**: The Core pod failed to start or crashed on initialization.
 - **Resolution**: Inspect Core container logs:
+
   ```bash
   kubectl -n rhaf-system logs deployment/rhaf-core
   ```
+
   Check for invalid Wanaku configurations, volume permission issues, or missing environment variables.
 
 ### 4. `ImmutableNamespaceBase` on `RHAFMCPServer`
@@ -39,6 +42,7 @@ and Core deployments.
 
 - **Cause**: The operator cannot reach the Core management API.
 - **Resolution**: Check whether the `rhaf-core` pod is running and healthy:
+
   ```bash
   kubectl -n rhaf-system get pods -l app.kubernetes.io/name=rhaf-core
   ```
