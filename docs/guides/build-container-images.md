@@ -108,13 +108,13 @@ then combines them into a multi-architecture manifest list.
 
 1. Build and push per-architecture images on each target architecture:
 
-```bash
-make build-image PUSH=true IMAGE_TAG=quay.io/rhaf-ai/rhaf-portal-operator:v0.1.0
-```
+   ```bash
+   make build-image PUSH=true IMAGE_TAG=quay.io/rhaf-ai/rhaf-portal-operator:v0.1.0
+   ```
 
 2. Assemble and publish the multi-architecture manifest with Podman:
 
-```bash
-podman login quay.io
-make build-image-manifest IMAGE_TAG=quay.io/rhaf-ai/rhaf-portal-operator:v0.1.0
-```
+   ```bash
+   podman login quay.io
+   make build-image-manifest IMAGE_TAG=quay.io/rhaf-ai/rhaf-portal-operator:v0.1.0
+   ```
