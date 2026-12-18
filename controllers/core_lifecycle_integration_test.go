@@ -47,7 +47,7 @@ func TestCoreLifecycleIntegration(t *testing.T) {
 
 	apply := func(config rhaf.ForwardRequest) *rhaf.Forward {
 		t.Helper()
-		if reason, message, err := reconcileForward(ctx, coreClient, config); err != nil || reason != reasonRegistered {
+		if reason, message, err := reconcileForward(ctx, coreClient, config, nil); err != nil || reason != reasonRegistered {
 			t.Fatalf("reconcile real Core: %s %s, error = %v", reason, message, err)
 		}
 		actual, err := coreClient.Get(ctx, name)

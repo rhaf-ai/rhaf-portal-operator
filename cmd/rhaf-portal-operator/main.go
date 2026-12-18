@@ -58,6 +58,7 @@ func main() {
 			&corev1.Service{}:               workloadCache,
 			&corev1.PersistentVolumeClaim{}: workloadCache,
 			&corev1.ConfigMap{}:             workloadCache,
+			&corev1.Secret{}:                workloadCache,
 			&networkingv1.Ingress{}:         workloadCache,
 		}},
 		Metrics:                metricsserver.Options{BindAddress: metricsAddress},

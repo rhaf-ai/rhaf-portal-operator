@@ -13,12 +13,16 @@ and Core deployments.
 
 ### 2. `ConfigValid` is `False` on `RHAFPortalCore`
 
-- **Cause**: The ConfigMap or key specified in `spec.wanakuConfig.configMapRef` does not exist
-  in the operator's release namespace.
-- **Resolution**: Verify that the ConfigMap exists and contains the expected key:
+- **Cause**: A configuration input is invalid, or a required ConfigMap, Secret,
+  or key is missing from the operator's release namespace.
+- **Resolution**: Read the condition's `reason` and `message`. Check the referenced
+  object and key in the release namespace. The operator keeps the existing Core
+  workload while it waits for valid inputs.
 
   ```bash
-  kubectl -n rhaf-system get configmap <name> -o yaml
+  kubectl get rhafportalcore core -o yaml
+  kubectl -n rhaf-system describe configmap portal-inputs
+  kubectl -n rhaf-system describe secret inventory-credentials
   ```
 
 ### 3. `CoreAvailable` is `False` with `CrashLoopBackOff`
