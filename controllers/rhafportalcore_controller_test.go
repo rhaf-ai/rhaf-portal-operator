@@ -344,24 +344,24 @@ func TestReconcileCoreWanakuConfig(t *testing.T) {
 	})
 
 	t.Run("content change rolls the pod template", func(t *testing.T) {
-		configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "wanaku", Namespace: "test"}, Data: map[string]string{"config.yaml": "a: 1"}}
+		configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "wanaku", Namespace: "test"}, Data: map[string]string{"config.yaml": "audit: {max_records: 100}"}}
 		reconciler, kubeClient := newCoreReconciler(t, core.DeepCopy(), configMap)
 		reconcileCore(t, reconciler, core)
 
 		deployment := &appsv1.Deployment{}
 		exists(t, kubeClient, "rhaf-core", deployment)
-		before := deployment.Spec.Template.Annotations[wanakuConfigHashAnnotation]
+		before := deployment.Spec.Template.Annotations[coreConfigRevisionAnnotation]
 		if before == "" {
 			t.Fatal("config hash annotation missing")
 		}
 
-		configMap.Data["config.yaml"] = "a: 2"
+		configMap.Data["config.yaml"] = "audit: {max_records: 200}"
 		if err := kubeClient.Update(t.Context(), configMap); err != nil {
 			t.Fatalf("update configmap: %v", err)
 		}
 		reconcileCore(t, reconciler, core)
 		exists(t, kubeClient, "rhaf-core", deployment)
-		if after := deployment.Spec.Template.Annotations[wanakuConfigHashAnnotation]; after == before {
+		if after := deployment.Spec.Template.Annotations[coreConfigRevisionAnnotation]; after == before {
 			t.Fatalf("config hash unchanged after content change: %s", after)
 		}
 	})
@@ -475,5 +475,100 @@ func TestReconcileCoreWaitsForPreviousCorePods(t *testing.T) {
 	reconcileCore(t, reconciler, core)
 	if !exists(t, kubeClient, "rhaf-core", &appsv1.Deployment{}) {
 		t.Fatal("deployment not created after the previous pod exited")
+	}
+}
+
+func TestReconcileCoreCredentialRotation(t *testing.T) {
+	core := testCore()
+	core.Spec.Env = []corev1.EnvVar{{
+		Name: "TOKEN",
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "credential"}, Key: "token",
+		}},
+	}}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "credential"},
+		Data:       map[string][]byte{"token": []byte("first-credential")},
+	}
+	reconciler, kube := newCoreReconciler(t, core, secret)
+	templateRevision := func() string {
+		t.Helper()
+		deployment := &appsv1.Deployment{}
+		if !exists(t, kube, coreDeploymentName, deployment) {
+			t.Fatal("expected a Core Deployment")
+		}
+
+		return deployment.Spec.Template.Annotations[coreConfigRevisionAnnotation]
+	}
+	update := func() {
+		t.Helper()
+		if err := kube.Update(t.Context(), secret); err != nil {
+			t.Fatal(err)
+		}
+		reconcileCore(t, reconciler, core)
+	}
+	setReady := func() {
+		t.Helper()
+		deployment := &appsv1.Deployment{}
+		if !exists(t, kube, coreDeploymentName, deployment) {
+			t.Fatal("expected a Core Deployment")
+		}
+		deployment.Status = appsv1.DeploymentStatus{
+			ObservedGeneration: deployment.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}},
+		}
+		if err := kube.Status().Update(t.Context(), deployment); err != nil {
+			t.Fatal(err)
+		}
+		reconcileCore(t, reconciler, core)
+	}
+
+	reconcileCore(t, reconciler, core)
+	before := templateRevision()
+	// A new controller instance must calculate the same revision from stored state.
+	reconciler = &RHAFPortalCoreReconciler{Client: kube, APIReader: kube, WorkloadNamespace: "test"}
+	setReady()
+	if before == "" || getCore(t, kube, core.Name).Status.AppliedConfigRevision != before {
+		t.Fatal("ready Core did not report the active revision")
+	}
+	if requests := reconciler.coresForSecret(t.Context(), secret); len(requests) != 1 || requests[0].Name != core.Name {
+		t.Fatalf("Secret did not enqueue Core: %v", requests)
+	}
+	secret.Data["unused"] = []byte("unrelated")
+	secret.Labels = map[string]string{"change": "metadata"}
+	update()
+	if templateRevision() != before {
+		t.Fatal("unrelated changes rolled Core")
+	}
+
+	delete(secret.Data, "token")
+	update()
+	current := getCore(t, kube, core.Name)
+	assertCondition(t, current, rhafv1alpha1.ConditionConfigValid, metav1.ConditionFalse, reasonSecretKey)
+	assertCondition(t, current, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionTrue, reasonAvailable)
+	if templateRevision() != before || current.Status.AppliedConfigRevision != before || current.Status.ConfigRevision != "" ||
+		!exists(t, kube, configurationConfigMapName(before), &corev1.ConfigMap{}) {
+		t.Fatal("missing key did not preserve the last valid workload")
+	}
+
+	// Simulate the Deployment controller reporting a pending rollout.
+	deployment := &appsv1.Deployment{}
+	exists(t, kube, coreDeploymentName, deployment)
+	deployment.Status.UpdatedReplicas = 0
+	if err := kube.Status().Update(t.Context(), deployment); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["token"] = []byte("rotated-credential")
+	update()
+	after := templateRevision()
+	current = getCore(t, kube, core.Name)
+	if after == "" || after == before || current.Status.ConfigRevision != after || current.Status.AppliedConfigRevision != "" ||
+		!exists(t, kube, configurationConfigMapName(before), &corev1.ConfigMap{}) {
+		t.Fatal("rotation did not stage a new revision while retaining the previous one")
+	}
+	setReady()
+	if getCore(t, kube, core.Name).Status.AppliedConfigRevision != after ||
+		exists(t, kube, configurationConfigMapName(before), &corev1.ConfigMap{}) {
+		t.Fatal("ready revision was not reported or obsolete configuration was retained")
 	}
 }

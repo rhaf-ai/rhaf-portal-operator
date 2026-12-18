@@ -230,10 +230,15 @@ func parseArgs(args []string) (commandOptions, error) {
 }
 
 func (options commandOptions) validateCoreURL() error {
+	const usage = "set --core-url to an HTTP(S) management base URL without credentials, query, or fragment"
 	parsed, err := url.Parse(options.coreURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+	if err != nil {
+		// Drop the url.Error wrapper: it contains the address, which can contain credentials.
+		return fmt.Errorf("%s: %w", usage, errors.Unwrap(err))
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") ||
 		parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(options.coreURL, "?#") {
-		return errors.New("set --core-url to an HTTP(S) management base URL without credentials, query, or fragment")
+		return errors.New(usage)
 	}
 	if options.insecure && parsed.Scheme != "https" {
 		return errors.New("--insecure requires an HTTPS --core-url")

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -90,7 +91,7 @@ func (r *RHAFMCPServerReconciler) reconcileServer(ctx context.Context, server *r
 		}
 		logConditionChanges(ctx, original.Status.Conditions, server.Status.Conditions, registrationErr)
 	}
-	if reason == reasonCoreUnavailable && registrationErr == nil {
+	if (reason == reasonCoreUnavailable || reason == reasonWaitingForBindings) && registrationErr == nil {
 		return ctrl.Result{RequeueAfter: unavailableRequeue}, nil
 	}
 
@@ -121,12 +122,76 @@ func (r *RHAFMCPServerReconciler) reconcileRegistration(ctx context.Context, ser
 		return reasonCoreUnavailable, "Waiting for the Core management Service to become ready", nil
 	}
 	logger.V(1).Info("Resolved the Core management Service", "core", core.Name, "serviceURL", serviceURL)
-	desired, err := desiredForward(server, core)
+	mcpSrvforwardReq, err := desiredForward(server, core)
 	if err != nil {
 		return reasonInvalidDeclaration, err.Error(), err
 	}
 
-	return reconcileForward(ctx, rhaf.New(serviceURL, r.HTTPClient), desired)
+	coreClient := rhaf.New(serviceURL, r.HTTPClient)
+
+	return reconcileForward(ctx, coreClient, mcpSrvforwardReq, func() (string, error) {
+		return r.verifyRegistrationBindings(ctx, core, coreClient, mcpSrvforwardReq)
+	})
+}
+
+func (r *RHAFMCPServerReconciler) verifyRegistrationBindings(
+	ctx context.Context,
+	core *rhafv1alpha1.RHAFPortalCore,
+	coreClient *rhaf.Client,
+	mcpSrvForwardReq rhaf.ForwardRequest,
+) (string, error) {
+	condition := meta.FindStatusCondition(core.Status.Conditions, rhafv1alpha1.ConditionConfigValid)
+	applied := core.Status.AppliedConfigRevision
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != core.Generation ||
+		applied == "" || applied != core.Status.ConfigRevision {
+		return "Waiting for Core to apply its desired configuration", nil
+	}
+
+	// A referenced object can change without advancing the Core custom resource
+	// generation. Check the current inputs before issuing a registration write.
+	resolver := &RHAFPortalCoreReconciler{Client: r.Client, APIReader: r.APIReader, WorkloadNamespace: r.WorkloadNamespace}
+	wnakuConf, reason, _, err := resolver.resolveCoreConfiguration(ctx, core)
+	if err != nil {
+		return "Could not resolve the desired Core configuration", err
+	}
+	if reason != "" || wnakuConf.Revision != applied {
+		return "Waiting for Core to apply its desired configuration", nil
+	}
+
+	allowedPurposeRaw := []struct{ id, purpose string }{
+		{mcpSrvForwardReq.CredentialBindings.Discovery, "discovery"},
+		{mcpSrvForwardReq.CredentialBindings.Invocation, "invocation"},
+	}
+	for _, allowedPurpose := range allowedPurposeRaw {
+		if allowedPurpose.id == "" {
+			continue
+		}
+		wanakuBinding, ok := wnakuConf.Bindings[allowedPurpose.id]
+		if !ok {
+			return fmt.Sprintf("Credential binding id=%q set in RHAFMCPServer not found in wanaku bindings", allowedPurpose.id), nil
+		}
+		if wanakuBinding.ForwardID != mcpSrvForwardReq.Name {
+			return fmt.Sprintf("RHAFMCPServer name=%q and forward_id=%q (bindings in wanaku configuration) must be equal.", mcpSrvForwardReq.Name, wanakuBinding.ForwardID), nil
+		}
+		if !slices.Contains(wanakuBinding.AllowedPurposes, allowedPurpose.purpose) {
+			return fmt.Sprintf("Purpose=%q set credentialBindings of RHAFMCPServer %q not allowed in it's corresponding binding in wanaku", allowedPurpose.purpose, mcpSrvForwardReq.Name), nil
+		}
+	}
+	for i, selection := range allowedPurposeRaw {
+		if selection.id == "" || i > 0 && selection.id == allowedPurposeRaw[0].id {
+			continue
+		}
+		actual, err := coreClient.GetBinding(ctx, selection.id)
+		if err != nil {
+			return "Could not verify the configured Core credential binding", err
+		}
+		expected := wnakuConf.Bindings[selection.id]
+		if !expected.Matches(actual) {
+			return fmt.Sprintf("Waiting for Core to load configured binding %q", selection.id), nil
+		}
+	}
+
+	return "", nil
 }
 
 // readyCore uses the management Service owner to select the active installation

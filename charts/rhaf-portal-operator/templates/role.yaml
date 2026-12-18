@@ -98,6 +98,17 @@ rules:
       - get
       - list
       - watch
+      - create
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+      - list
+      - watch
+      - create
   - apiGroups:
       - ""
     resources:

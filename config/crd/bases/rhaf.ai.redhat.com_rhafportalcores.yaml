@@ -19,8 +19,11 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.conditions[?(@.type=="PresentationReady")].status
+    - jsonPath: .status.conditions[?(@.type=="CoreAvailable")].status
       name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="CoreAvailable")].reason
+      name: Reason
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -578,6 +581,33 @@ spec:
                   rule: '!has(self.runAsNonRoot) || self.runAsNonRoot'
                 - message: runAsUser cannot be 0
                   rule: '!has(self.runAsUser) || self.runAsUser != 0'
+              productCatalog:
+                description: ProductCatalog references a ConfigMap key with the product
+                  catalog.
+                properties:
+                  configMapRef:
+                    description: ConfigMapRef selects the ConfigMap key to use.
+                    properties:
+                      key:
+                        description: Key is the ConfigMap data key that holds the
+                          YAML document.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[-._a-zA-Z0-9]+$
+                        type: string
+                      name:
+                        description: Name is the ConfigMap name.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                required:
+                - configMapRef
+                type: object
               resources:
                 description: Resources configures CPU and memory requests and limits
                   for the Core runtime.
@@ -638,6 +668,33 @@ spec:
                       More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                     type: object
                 type: object
+              rhafConfig:
+                description: RhafConfig references a ConfigMap key with RHAF settings
+                  YAML.
+                properties:
+                  configMapRef:
+                    description: ConfigMapRef selects the ConfigMap key to use.
+                    properties:
+                      key:
+                        description: Key is the ConfigMap data key that holds the
+                          YAML document.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[-._a-zA-Z0-9]+$
+                        type: string
+                      name:
+                        description: Name is the ConfigMap name.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                required:
+                - configMapRef
+                type: object
               storage:
                 default: {}
                 description: Storage configures the persistent data volume used by
@@ -661,7 +718,7 @@ spec:
               wanakuConfig:
                 description: |-
                   WanakuConfig references a ConfigMap key with the Wanaku bootstrap YAML.
-                  The operator mounts it read-only and passes it to Core with --wanaku-config.
+                  The operator renders it with the Core defaults and mounts the result read-only.
                 properties:
                   configMapRef:
                     description: ConfigMapRef selects a key of a ConfigMap in the
@@ -698,6 +755,10 @@ spec:
           status:
             description: RHAFPortalCoreStatus defines the observed state of RHAFPortalCore.
             properties:
+              appliedConfigRevision:
+                description: AppliedConfigRevision identifies the configuration served
+                  by the Ready Core workload.
+                type: string
               conditions:
                 description: |-
                   Conditions report configuration validity, registration, freshness, upstream
@@ -760,6 +821,9 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              configRevision:
+                description: ConfigRevision identifies the desired, validated configuration.
+                type: string
               observedGeneration:
                 description: ObservedGeneration is the most recent generation observed
                   by the controller.

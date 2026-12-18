@@ -72,7 +72,7 @@ func TestCoreReconcileLogs(t *testing.T) {
 			t.Fatalf("generation-only change repeated condition: %+v", entry)
 		}
 	}
-	if err := kube.Create(ctx, &corev1.ConfigMap{Name: "missing", Namespace: "test", Data: map[string]string{"config": "value"}}); err != nil {
+	if err := kube.Create(ctx, &corev1.ConfigMap{Name: "missing", Namespace: "test", Data: map[string]string{"config": "{}"}}); err != nil {
 		t.Fatal(err)
 	}
 	created, recovered := false, false

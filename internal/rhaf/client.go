@@ -104,6 +104,7 @@ func (e *StatusError) Error() string {
 type Client struct {
 	collection string
 	catalog    string
+	bindings   string
 	httpClient http.Client
 }
 
@@ -126,6 +127,7 @@ func New(baseURL string, httpClient *http.Client) *Client {
 	return &Client{
 		collection: baseURL + forwardsPath,
 		catalog:    baseURL + "/api/rhaf/v1/catalog",
+		bindings:   baseURL + "/api/v1/bindings",
 		httpClient: boundedClient,
 	}
 }
@@ -171,7 +173,7 @@ func list[T any](ctx context.Context, c *Client, summary func(T) ForwardSummary)
 		Error jsontext.Value `json:"error"`
 	}
 	if err := jsonv2.UnmarshalRead(response.Body, &envelope); err != nil || envelope.Data == nil || envelope.Error.Kind() != 'n' {
-		return nil, errors.New("invalid Core forward collection envelope")
+		return nil, withCause("invalid Core forward collection envelope", err)
 	}
 	for _, item := range envelope.Data {
 		entry := summary(item)
@@ -446,7 +448,7 @@ func (c *Client) verifyAbsence(ctx context.Context, name string) error {
 
 	decoder := jsontext.NewDecoder(response.Body)
 	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
-		return errors.New("invalid core lifecycle collection envelope")
+		return withCause("invalid core lifecycle collection envelope", err)
 	}
 	var sawData, sawNullError bool
 	for decoder.PeekKind() != '}' {
@@ -463,7 +465,7 @@ func (c *Client) verifyAbsence(ctx context.Context, name string) error {
 		case "error":
 			token, err := decoder.ReadToken()
 			if err != nil || token.Kind() != 'n' {
-				return errors.New("invalid core lifecycle collection error field")
+				return withCause("invalid core lifecycle collection error field", err)
 			}
 			sawNullError = true
 		default:
@@ -476,7 +478,11 @@ func (c *Client) verifyAbsence(ctx context.Context, name string) error {
 		return err
 	}
 	if _, err := decoder.ReadToken(); !errors.Is(err, io.EOF) || !sawData || !sawNullError {
-		return errors.New("invalid core lifecycle collection envelope")
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+
+		return withCause("invalid core lifecycle collection envelope", err)
 	}
 
 	return nil
@@ -485,7 +491,7 @@ func (c *Client) verifyAbsence(ctx context.Context, name string) error {
 // verifyCollectionNames consumes one entry at a time so memory use does not grow with the number of forwards.
 func verifyCollectionNames(ctx context.Context, decoder *jsontext.Decoder, name string) error {
 	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '[' {
-		return errors.New("invalid core lifecycle collection data")
+		return withCause("invalid core lifecycle collection data", err)
 	}
 	count := 0
 	for decoder.PeekKind() != ']' {
@@ -588,4 +594,13 @@ func decodeLifecycleJSON(data []byte, target any, strict bool) error {
 	}
 
 	return json.Unmarshal(data, target)
+}
+
+// withCause adds a cause that can be nil when the failed check does not come from an error.
+func withCause(message string, cause error) error {
+	if cause == nil {
+		return errors.New(message)
+	}
+
+	return fmt.Errorf("%s: %w", message, cause)
 }

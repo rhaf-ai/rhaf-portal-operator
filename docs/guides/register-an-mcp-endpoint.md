@@ -35,27 +35,28 @@ kubectl apply -f mcp-server.yaml
 
 ## Declare an authenticated MCP endpoint
 
-For endpoints that require authentication, add credential binding IDs to
-`spec.credentialBindings`:
+For endpoints that require authentication, [supply the Wanaku binding definition
+and Secret reference](install-rhaf-portal-core.md#supply-configuration-inputs).
+The binding's `forwardId` must match the endpoint's `metadata.name`. Its HTTPS
+origin must match the endpoint's scheme, host, and effective port. Add the
+binding ID to each purpose the endpoint uses.
 
 ```yaml
 apiVersion: rhaf.ai.redhat.com/v1alpha1
 kind: RHAFMCPServer
 metadata:
-  name: kafka-dev-mcp
-  namespace: kafka-dev-environment
+  name: inventory
+  namespace: rhaf-system
 spec:
-  address: http://kafka-mcp.kafka-dev.svc:8080/mcp
-  namespaceBase: kafka-dev
-  labels:
-    rhaf.portal/product-id: kafka
+  address: https://inventory.example.org/mcp
+  namespaceBase: inventory
   credentialBindings:
-    discovery: kafka-token
-    invocation: kafka-token
+    discovery: inventory-token
+    invocation: inventory-token
 ```
 
-> **Important**: The credential binding definitions must be loaded in the Core
-> configuration before using their IDs in `RHAFMCPServer`.
+The operator waits for the Ready Core to report the expected bindings before
+submitting a new or changed authenticated registration.
 
 ## Forward naming and label rules
 
