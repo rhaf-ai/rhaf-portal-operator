@@ -58,7 +58,7 @@ func coreContainer(t *testing.T, deployment *appsv1.Deployment) corev1.Container
 
 func TestMutateDeploymentDefaults(t *testing.T) {
 	deployment := &appsv1.Deployment{}
-	mutateDeployment(deployment, testCore(), "")
+	mutateDeployment(deployment, testCore(), coreConfiguration{Revision: "baseline"})
 
 	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 {
 		t.Errorf("replicas = %v, want 1", deployment.Spec.Replicas)
@@ -75,7 +75,10 @@ func TestMutateDeploymentDefaults(t *testing.T) {
 	if container.Image != "quay.io/rhaf-ai/rhaf-portal-core:1.0" {
 		t.Errorf("image = %q", container.Image)
 	}
-	wantArgs := []string{"--management-listen=0.0.0.0:8080", "--mcp-listen=0.0.0.0:8081", "--data-dir=/var/lib/rhaf-portal"}
+	wantArgs := []string{
+		"--management-listen=0.0.0.0:8080", "--mcp-listen=0.0.0.0:8081", "--data-dir=/var/lib/rhaf-portal",
+		"--wanaku-config=/etc/rhaf-portal/config/wanaku.yaml", "--rhaf-config=/etc/rhaf-portal/config/rhaf.yaml",
+	}
 	if !slices.Equal(container.Args, wantArgs) {
 		t.Errorf("args = %v, want %v", container.Args, wantArgs)
 	}
@@ -90,12 +93,12 @@ func TestMutateDeploymentDefaults(t *testing.T) {
 		t.Errorf("volume mounts = %v, want data mount", container.VolumeMounts)
 	}
 	volumes := deployment.Spec.Template.Spec.Volumes
-	if len(volumes) != 2 || volumes[0].PersistentVolumeClaim == nil || volumes[0].PersistentVolumeClaim.ClaimName != "rhaf-core-data" ||
+	if len(volumes) != 3 || volumes[0].PersistentVolumeClaim == nil || volumes[0].PersistentVolumeClaim.ClaimName != "rhaf-core-data" ||
 		volumes[1].EmptyDir == nil {
 		t.Errorf("volumes = %+v, want the rhaf-core-data PVC and a tmp emptyDir", volumes)
 	}
-	if _, ok := deployment.Spec.Template.Annotations[wanakuConfigHashAnnotation]; ok {
-		t.Errorf("unexpected config hash annotation without wanakuConfig")
+	if got := deployment.Spec.Template.Annotations[coreConfigRevisionAnnotation]; got != "baseline" {
+		t.Errorf("configuration revision = %q, want baseline", got)
 	}
 	security := container.SecurityContext
 	if security == nil || security.RunAsNonRoot == nil || !*security.RunAsNonRoot ||
@@ -123,12 +126,12 @@ func TestMutateDeploymentCustomPortsAndWanakuConfig(t *testing.T) {
 		ConfigMapRef: rhafv1alpha1.ConfigMapKeyReference{Name: "wanaku", Key: "bootstrap.yaml"},
 	}
 	deployment := &appsv1.Deployment{}
-	mutateDeployment(deployment, core, "hash-1")
+	mutateDeployment(deployment, core, coreConfiguration{Revision: "hash-1", Files: map[string]string{wanakuConfigFile: "{}", rhafConfigFile: "{}", productCatalogFile: "{}"}})
 
 	container := coreContainer(t, deployment)
 	wantArgs := []string{
 		"--management-listen=0.0.0.0:9090", "--mcp-listen=0.0.0.0:9091", "--data-dir=/var/lib/rhaf-portal",
-		"--wanaku-config=/etc/rhaf-portal/config/wanaku.yaml",
+		"--wanaku-config=/etc/rhaf-portal/config/wanaku.yaml", "--rhaf-config=/etc/rhaf-portal/config/rhaf.yaml",
 	}
 	if !slices.Equal(container.Args, wantArgs) {
 		t.Errorf("args = %v, want %v", container.Args, wantArgs)
@@ -140,45 +143,40 @@ func TestMutateDeploymentCustomPortsAndWanakuConfig(t *testing.T) {
 	}) {
 		t.Errorf("ports = %v, want management 9090 and mcp 9091", container.Ports)
 	}
-	if deployment.Spec.Template.Annotations[wanakuConfigHashAnnotation] != "hash-1" {
+	if deployment.Spec.Template.Annotations[coreConfigRevisionAnnotation] != "hash-1" {
 		t.Errorf("annotations = %v, want hash-1", deployment.Spec.Template.Annotations)
 	}
 
 	var configVolume *corev1.Volume
 	for index := range deployment.Spec.Template.Spec.Volumes {
-		if deployment.Spec.Template.Spec.Volumes[index].Name == wanakuConfigVolumeName {
+		if deployment.Spec.Template.Spec.Volumes[index].Name == coreConfigVolumeName {
 			configVolume = &deployment.Spec.Template.Spec.Volumes[index]
 		}
 	}
-	if configVolume == nil || configVolume.ConfigMap == nil || configVolume.ConfigMap.Name != "wanaku" ||
-		len(configVolume.ConfigMap.Items) != 1 || configVolume.ConfigMap.Items[0] != (corev1.KeyToPath{Key: "bootstrap.yaml", Path: "wanaku.yaml"}) {
-		t.Errorf("config volume = %+v, want wanaku/bootstrap.yaml as wanaku.yaml", configVolume)
+	wantFiles := []corev1.KeyToPath{
+		{Key: productCatalogFile, Path: productCatalogFile},
+		{Key: rhafConfigFile, Path: rhafConfigFile},
+		{Key: wanakuConfigFile, Path: wanakuConfigFile},
+	}
+	if configVolume == nil || configVolume.ConfigMap == nil || configVolume.ConfigMap.Name != "rhaf-core-config-hash-1" ||
+		!slices.Equal(configVolume.ConfigMap.Items, wantFiles) {
+		t.Errorf("config volume = %+v, want all three rendered files", configVolume)
 	}
 	if !slices.ContainsFunc(container.VolumeMounts, func(mount corev1.VolumeMount) bool {
-		return mount.Name == wanakuConfigVolumeName && mount.MountPath == "/etc/rhaf-portal/config" && mount.ReadOnly
+		return mount.Name == coreConfigVolumeName && mount.MountPath == "/etc/rhaf-portal/config" && mount.ReadOnly
 	}) {
 		t.Errorf("volume mounts = %v, want read-only config mount", container.VolumeMounts)
 	}
 
-	// Removing the configuration removes the volume, mount, argument, and annotation.
-	core.Spec.WanakuConfig = nil
-	mutateDeployment(deployment, core, "")
-	container = coreContainer(t, deployment)
-	if len(container.Args) != 3 || len(container.VolumeMounts) != 2 || len(deployment.Spec.Template.Spec.Volumes) != 2 {
-		t.Errorf("config not removed: args=%v mounts=%v volumes=%v", container.Args, container.VolumeMounts, deployment.Spec.Template.Spec.Volumes)
-	}
-	if _, ok := deployment.Spec.Template.Annotations[wanakuConfigHashAnnotation]; ok {
-		t.Errorf("config hash annotation not removed")
-	}
 }
 
 func TestMutateDeploymentPreservesServerDefaults(t *testing.T) {
 	deployment := &appsv1.Deployment{}
-	mutateDeployment(deployment, testCore(), "")
+	mutateDeployment(deployment, testCore(), coreConfiguration{})
 	deployment.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/dev/termination-log"
 	deployment.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
 
-	mutateDeployment(deployment, testCore(), "")
+	mutateDeployment(deployment, testCore(), coreConfiguration{})
 
 	container := coreContainer(t, deployment)
 	if container.TerminationMessagePath != "/dev/termination-log" || container.ImagePullPolicy != corev1.PullIfNotPresent {
@@ -237,19 +235,10 @@ func TestNewDataPVC(t *testing.T) {
 	}
 }
 
-func TestWanakuConfigHash(t *testing.T) {
-	if wanakuConfigHash("a: 1") == wanakuConfigHash("a: 2") {
-		t.Fatal("hash does not change with content")
-	}
-	if wanakuConfigHash("a: 1") != wanakuConfigHash("a: 1") {
-		t.Fatal("hash is not stable")
-	}
-}
-
 func TestMutateDeploymentPodSecurityContext(t *testing.T) {
 	core := testCore()
 	deployment := &appsv1.Deployment{}
-	mutateDeployment(deployment, core, "")
+	mutateDeployment(deployment, core, coreConfiguration{})
 	security := deployment.Spec.Template.Spec.SecurityContext
 	if security == nil || security.RunAsNonRoot == nil || !*security.RunAsNonRoot || security.FSGroup != nil || security.RunAsUser != nil ||
 		security.SeccompProfile == nil || security.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
@@ -258,7 +247,7 @@ func TestMutateDeploymentPodSecurityContext(t *testing.T) {
 
 	// User settings are kept; runAsNonRoot is always enforced.
 	core.Spec.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: new(int64(1001)), RunAsNonRoot: new(false)}
-	mutateDeployment(deployment, core, "")
+	mutateDeployment(deployment, core, coreConfiguration{})
 	security = deployment.Spec.Template.Spec.SecurityContext
 	if security == nil || security.FSGroup == nil || *security.FSGroup != 1001 || security.RunAsNonRoot == nil || !*security.RunAsNonRoot {
 		t.Errorf("pod security context = %+v, want fsGroup 1001 and runAsNonRoot", security)
@@ -272,10 +261,10 @@ func TestMutateDeploymentAdoptionKeepsSelectorMatchingTemplate(t *testing.T) {
 	previous := testCore()
 	previous.Name = "previous"
 	deployment := &appsv1.Deployment{}
-	mutateDeployment(deployment, previous, "")
+	mutateDeployment(deployment, previous, coreConfiguration{})
 
 	current := testCore()
-	mutateDeployment(deployment, current, "")
+	mutateDeployment(deployment, current, coreConfiguration{})
 
 	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
 	if err != nil {
@@ -295,7 +284,7 @@ func TestMutateDeploymentHonorsExplicitSeccompProfile(t *testing.T) {
 		Type: corev1.SeccompProfileTypeLocalhost, LocalhostProfile: new("profiles/core.json"),
 	}}
 	deployment := &appsv1.Deployment{}
-	mutateDeployment(deployment, core, "")
+	mutateDeployment(deployment, core, coreConfiguration{})
 
 	pod := deployment.Spec.Template.Spec.SecurityContext
 	if pod == nil || pod.SeccompProfile == nil || pod.SeccompProfile.Type != corev1.SeccompProfileTypeLocalhost ||
@@ -320,7 +309,7 @@ func TestMutateDeploymentPodConfiguration(t *testing.T) {
 		{Name: "MEMORY_LIMIT", ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.memory"}}},
 	}
 	core.Spec.PodLabels = map[string]string{customKey: "before", "app.kubernetes.io/name": "wrong", "pod-template-hash": "wrong"}
-	core.Spec.PodAnnotations = map[string]string{customKey: "before", wanakuConfigHashAnnotation: "wrong"}
+	core.Spec.PodAnnotations = map[string]string{customKey: "before", coreConfigRevisionAnnotation: "wrong"}
 	core.Spec.WanakuConfig = &rhafv1alpha1.RHAFPortalCoreWanakuConfigSpec{}
 	deployment := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -328,7 +317,7 @@ func TestMutateDeploymentPodConfiguration(t *testing.T) {
 		},
 	}}}
 
-	mutateDeployment(deployment, core, "real-hash")
+	mutateDeployment(deployment, core, coreConfiguration{Revision: "real-hash", Env: core.Spec.Env})
 	template := &deployment.Spec.Template
 	env := coreContainer(t, deployment).Env
 	if len(env) != 4 || env[0].Name != "LOG_LEVEL" || env[0].Value != "debug" ||
@@ -341,12 +330,12 @@ func TestMutateDeploymentPodConfiguration(t *testing.T) {
 	}
 	if template.Labels[customKey] != "before" || template.Labels["app.kubernetes.io/name"] != "rhaf-portal-core" ||
 		template.Labels["pod-template-hash"] != "" || template.Annotations[customKey] != "before" ||
-		template.Annotations[wanakuConfigHashAnnotation] != "real-hash" {
+		template.Annotations[coreConfigRevisionAnnotation] != "real-hash" {
 		t.Fatalf("pod labels = %v, pod annotations = %v", template.Labels, template.Annotations)
 	}
 
 	stable := deployment.DeepCopy()
-	mutateDeployment(deployment, core, "real-hash")
+	mutateDeployment(deployment, core, coreConfiguration{Revision: "real-hash", Env: core.Spec.Env})
 	if !reflect.DeepEqual(stable, deployment) {
 		t.Fatal("reconciling the same pod configuration changed the deployment")
 	}
@@ -354,7 +343,7 @@ func TestMutateDeploymentPodConfiguration(t *testing.T) {
 	core.Spec.Env[0].Value = "info"
 	core.Spec.PodLabels[customKey] = "after"
 	delete(core.Spec.PodAnnotations, customKey)
-	mutateDeployment(deployment, core, "real-hash")
+	mutateDeployment(deployment, core, coreConfiguration{Revision: "real-hash", Env: core.Spec.Env})
 	if coreContainer(t, deployment).Env[0].Value != "info" || template.Labels[customKey] != "after" || template.Annotations[customKey] != "" {
 		t.Fatal("changed pod configuration did not replace the previous values")
 	}
@@ -363,9 +352,9 @@ func TestMutateDeploymentPodConfiguration(t *testing.T) {
 	core.Spec.PodLabels = nil
 	core.Spec.PodAnnotations = nil
 	core.Spec.WanakuConfig = nil
-	mutateDeployment(deployment, core, "")
+	mutateDeployment(deployment, core, coreConfiguration{Revision: "baseline"})
 	if len(coreContainer(t, deployment).Env) != 0 || template.Labels[customKey] != "" ||
-		template.Annotations[wanakuConfigHashAnnotation] != "" {
+		template.Annotations[coreConfigRevisionAnnotation] != "baseline" {
 		t.Fatal("removed configuration remained on the pod template")
 	}
 	if template.Labels[existingKey] != "keep" || template.Annotations[existingKey] != "keep" {

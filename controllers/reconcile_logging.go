@@ -13,6 +13,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
+// traceVerbosity matches LOG_LEVEL=trace in the operator logging setup.
+const traceVerbosity = 2
+
 func logWorkloadChange(ctx context.Context, kind, name string, operation controllerutil.OperationResult) {
 	if operation != controllerutil.OperationResultNone {
 		ctrl.LoggerFrom(ctx).V(1).Info("Core workload changed", "kind", kind, "resourceName", name, "operation", operation)

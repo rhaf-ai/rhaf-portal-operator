@@ -28,6 +28,7 @@ const (
 	reasonRegistrationRejected   = "RegistrationRejected"
 	reasonRegistrationFailed     = "RegistrationFailed"
 	reasonReplacementFailed      = "ReplacementFailed"
+	reasonWaitingForBindings     = "WaitingForBindings"
 )
 
 func forwardOwnerLabels(server *rhafv1alpha1.RHAFMCPServer, core *rhafv1alpha1.RHAFPortalCore) map[string]string {
@@ -97,7 +98,7 @@ func forwardBlock(current *rhaf.Forward, desired rhaf.ForwardRequest) (string, s
 	return "", "", nil
 }
 
-func reconcileForward(ctx context.Context, coreClient *rhaf.Client, desired rhaf.ForwardRequest) (string, string, error) {
+func reconcileForward(ctx context.Context, coreClient *rhaf.Client, desired rhaf.ForwardRequest, beforeWrite func() (string, error)) (string, string, error) {
 	current, err := coreClient.Get(ctx, desired.Name)
 	if err != nil {
 		return reasonRegistrationFailed, "Could not read the Core forward", err
@@ -110,7 +111,13 @@ func reconcileForward(ctx context.Context, coreClient *rhaf.Client, desired rhaf
 		if desired.Matches(current) {
 			return reasonRegistered, "Core has the declared forward configuration", nil
 		}
-
+	}
+	if beforeWrite != nil && (desired.CredentialBindings.Discovery != "" || desired.CredentialBindings.Invocation != "") {
+		if message, err := beforeWrite(); message != "" || err != nil {
+			return reasonWaitingForBindings, message, err
+		}
+	}
+	if current != nil {
 		err = coreClient.Replace(ctx, desired)
 	} else {
 		err = coreClient.Create(ctx, desired)

@@ -24,21 +24,30 @@ group `rhaf.ai.redhat.com/v1alpha1`.
 | `spec.mcp.ingress.hosts` | string[] | [] | Hostnames for the MCP Ingress. |
 | `spec.mcp.ingress.className` | string | null | IngressClass name. |
 | `spec.mcp.ingress.tls` | object | null | Ingress TLS configuration. |
-| `spec.wanakuConfig.configMapRef` | object | null | ConfigMap reference containing `wanaku.yaml`. |
-| `spec.env` | EnvVar[] | [] | Extra environment variables for the Core container. |
+| `spec.wanakuConfig.configMapRef` | object | null | Selects the Wanaku bootstrap configuration key. |
+| `spec.rhafConfig.configMapRef` | object | null | Selects the RHAF settings key. Omit the `catalog` section from the input. |
+| `spec.productCatalog.configMapRef` | object | null | Selects the product catalog key. The operator sets `catalog.path` in the rendered RHAF settings. |
+| `spec.env` | EnvVar[] | [] | Core environment variables. A managed binding must reference a required `secretKeyRef` entry. |
 | `spec.podLabels` | map[string]string | {} | Extra labels for the Core pod. |
 | `spec.podAnnotations` | map[string]string | {} | Extra annotations for the Core pod. |
 | `spec.podSecurityContext` | PodSecurityContext | null | Pod security settings (`fsGroup`, etc.). |
 
 ### Status conditions
 
+`status.configRevision` identifies the desired validated configuration.
+`status.appliedConfigRevision` identifies the configuration served by the Ready
+Core workload.
+
 | Condition | Description |
 |---|---|
 | `CoreAvailable` | Indicates whether the Core pod is running and ready. |
-| `ConfigValid` | Indicates whether the Wanaku ConfigMap reference is valid. |
+| `ConfigValid` | Indicates whether the operator can resolve and validate the desired configuration inputs. |
 | `IngressConfigured` | Indicates whether the MCP Ingress is reconciled. |
 | `ManagementIngressConfigured` | Indicates whether the Management Ingress is reconciled. |
 | `DuplicateInstallation` | Set to `True` when another resource is already active as the cluster singleton. |
+
+The `READY` and `REASON` columns of `kubectl get rhafportalcore` show the
+status and reason of the `CoreAvailable` condition.
 
 ---
 

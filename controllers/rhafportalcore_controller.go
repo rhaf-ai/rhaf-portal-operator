@@ -61,7 +61,7 @@ type RHAFPortalCoreReconciler struct {
 	WorkloadNamespace string
 
 	// APIReader reads objects that the manager does not cache: ConfigMaps (watched
-	// as metadata only) and Pods.
+	// as metadata only), Secrets, and Pods.
 	APIReader client.Reader
 }
 
@@ -72,7 +72,8 @@ type RHAFPortalCoreReconciler struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,resourceNames=rhaf-core-data,verbs=patch
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=ingressclasses,verbs=list
@@ -107,6 +108,8 @@ func (r *RHAFPortalCoreReconciler) Reconcile(ctx context.Context, request ctrl.R
 		meta.RemoveStatusCondition(&core.Status.Conditions, rhafv1alpha1.ConditionIngressConfigured)
 		meta.RemoveStatusCondition(&core.Status.Conditions, rhafv1alpha1.ConditionManagementIngressConfigured)
 		core.Status.ObservedGeneration = core.Generation
+		core.Status.ConfigRevision = ""
+		core.Status.AppliedConfigRevision = ""
 
 		return ctrl.Result{}, r.patchCoreStatus(ctx, original, core)
 	}
@@ -144,17 +147,8 @@ func (r *RHAFPortalCoreReconciler) patchCoreStatus(ctx context.Context, original
 }
 
 func (r *RHAFPortalCoreReconciler) reconcileWorkload(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore) (ctrl.Result, bool, error) {
-	if err := r.ensureDataPVC(ctx, core); err != nil {
-		return ctrl.Result{}, false, err
-	}
-	if err := r.applyService(ctx, core, coreManagementServiceName, managementPortName, managementPort(core)); err != nil {
-		return ctrl.Result{}, false, err
-	}
-	if err := r.applyService(ctx, core, coreMCPServiceName, mcpPortName, mcpPort(core)); err != nil {
-		return ctrl.Result{}, false, err
-	}
-
-	configHash, reason, message, err := r.resolveWanakuConfig(ctx, core)
+	configuration, reason, message, err := r.resolveCoreConfiguration(ctx, core)
+	core.Status.ConfigRevision = ""
 	if err != nil {
 		return ctrl.Result{}, false, err
 	}
@@ -166,6 +160,7 @@ func (r *RHAFPortalCoreReconciler) reconcileWorkload(ctx context.Context, core *
 		return result, false, availabilityErr
 	}
 	setCondition(core, rhafv1alpha1.ConditionConfigValid, metav1.ConditionTrue, reasonValid, "Configuration is valid")
+	core.Status.ConfigRevision = configuration.Revision
 
 	deployment := &appsv1.Deployment{Name: coreDeploymentName, Namespace: r.WorkloadNamespace}
 	waiting, err := r.previousCoreRunning(ctx, deployment)
@@ -178,8 +173,21 @@ func (r *RHAFPortalCoreReconciler) reconcileWorkload(ctx context.Context, core *
 
 		return ctrl.Result{RequeueAfter: cleanupRequeue}, false, nil
 	}
+	if err := r.publishCoreConfiguration(ctx, core, configuration); err != nil {
+		return ctrl.Result{}, false, err
+	}
+	if err := r.ensureDataPVC(ctx, core); err != nil {
+		return ctrl.Result{}, false, err
+	}
+	if err := r.applyService(ctx, core, coreManagementServiceName, managementPortName, managementPort(core)); err != nil {
+		return ctrl.Result{}, false, err
+	}
+	if err := r.applyService(ctx, core, coreMCPServiceName, mcpPortName, mcpPort(core)); err != nil {
+		return ctrl.Result{}, false, err
+	}
+
 	operation, err := controllerutil.CreateOrUpdate(ctx, r.Client, deployment, func() error {
-		mutateDeployment(deployment, core, configHash)
+		mutateDeployment(deployment, core, configuration)
 
 		return controllerutil.SetControllerReference(core, deployment, r.Scheme())
 	})
@@ -189,6 +197,9 @@ func (r *RHAFPortalCoreReconciler) reconcileWorkload(ctx context.Context, core *
 	logWorkloadChange(ctx, "Deployment", deployment.Name, operation)
 
 	result, err := r.reportAvailability(ctx, core)
+	if err == nil && core.Status.AppliedConfigRevision == configuration.Revision {
+		err = r.pruneCoreConfigurations(ctx, core)
+	}
 
 	return result, true, err
 }
@@ -309,35 +320,11 @@ func (r *RHAFPortalCoreReconciler) applyService(ctx context.Context, core *rhafv
 	return nil
 }
 
-// resolveWanakuConfig returns the content hash of the referenced ConfigMap key, or
-// a condition reason and message when the reference cannot be resolved.
-func (r *RHAFPortalCoreReconciler) resolveWanakuConfig(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore) (string, string, string, error) {
-	if core.Spec.WanakuConfig == nil {
-		return "", "", "", nil
-	}
-
-	reference := core.Spec.WanakuConfig.ConfigMapRef
-	configMap := &corev1.ConfigMap{}
-	err := r.APIReader.Get(ctx, types.NamespacedName{Name: reference.Name, Namespace: r.WorkloadNamespace}, configMap)
-	if apierrors.IsNotFound(err) {
-		return "", reasonConfigMapNotFound, fmt.Sprintf("ConfigMap %q does not exist", reference.Name), nil
-	}
-	if err != nil {
-		return "", "", "", fmt.Errorf("get ConfigMap %s: %w", reference.Name, err)
-	}
-
-	content, ok := configMap.Data[reference.Key]
-	if !ok {
-		return "", reasonConfigMapKeyNotFound, fmt.Sprintf("ConfigMap %q has no key %q", reference.Name, reference.Key), nil
-	}
-
-	return wanakuConfigHash(content), "", "", nil
-}
-
 // reportAvailability sets CoreAvailable from the Deployment and Core pod state.
 func (r *RHAFPortalCoreReconciler) reportAvailability(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore) (ctrl.Result, error) {
 	deployment := &appsv1.Deployment{}
-	err := r.Get(ctx, types.NamespacedName{Name: coreDeploymentName, Namespace: r.WorkloadNamespace}, deployment)
+	core.Status.AppliedConfigRevision = ""
+	err := r.APIReader.Get(ctx, types.NamespacedName{Name: coreDeploymentName, Namespace: r.WorkloadNamespace}, deployment)
 	if apierrors.IsNotFound(err) {
 		setCondition(core, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionFalse, reasonNotDeployed, "The Core Deployment does not exist")
 
@@ -348,6 +335,9 @@ func (r *RHAFPortalCoreReconciler) reportAvailability(ctx context.Context, core 
 	}
 
 	if deploymentAvailable(deployment) {
+		if deployment.Status.UpdatedReplicas == 1 && deployment.Status.Replicas == 1 {
+			core.Status.AppliedConfigRevision = deployment.Spec.Template.Annotations[coreConfigRevisionAnnotation]
+		}
 		setCondition(core, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionTrue, reasonAvailable, "Core is ready")
 
 		return ctrl.Result{}, nil
@@ -424,7 +414,31 @@ func (r *RHAFPortalCoreReconciler) coresForConfigMap(ctx context.Context, config
 	}
 
 	return r.requestsForCores(ctx, func(core *rhafv1alpha1.RHAFPortalCore) bool {
-		return core.Spec.WanakuConfig != nil && core.Spec.WanakuConfig.ConfigMapRef.Name == configMap.GetName()
+		name := configMap.GetName()
+
+		return metav1.IsControlledBy(configMap, core) ||
+			core.Spec.WanakuConfig != nil && core.Spec.WanakuConfig.ConfigMapRef.Name == name ||
+			core.Spec.RhafConfig != nil && core.Spec.RhafConfig.ConfigMapRef.Name == name ||
+			core.Spec.ProductCatalog != nil && core.Spec.ProductCatalog.ConfigMapRef.Name == name
+	})
+}
+
+// coresForSecret maps metadata events to installations using the Secret.
+func (r *RHAFPortalCoreReconciler) coresForSecret(ctx context.Context, secret client.Object) []reconcile.Request {
+	if secret.GetNamespace() != r.WorkloadNamespace {
+		return nil
+	}
+
+	return r.requestsForCores(ctx, func(core *rhafv1alpha1.RHAFPortalCore) bool {
+		for _, variable := range core.Spec.Env {
+			source := variable.ValueFrom
+			if source != nil && source.SecretKeyRef != nil &&
+				(secret.GetName() == source.SecretKeyRef.Name || secret.GetName() == configurationKeyName) {
+				return true
+			}
+		}
+
+		return false
 	})
 }
 
@@ -460,6 +474,7 @@ func (r *RHAFPortalCoreReconciler) SetupWithManager(manager ctrl.Manager) error 
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.Ingress{}).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.coresForConfigMap), builder.OnlyMetadata).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.coresForSecret), builder.OnlyMetadata).
 		Watches(&rhafv1alpha1.RHAFPortalCore{}, handler.EnqueueRequestsFromMapFunc(r.remainingCores), builder.WithPredicates(predicate.Funcs{
 			CreateFunc:  func(event.CreateEvent) bool { return false },
 			UpdateFunc:  func(event.UpdateEvent) bool { return false },

@@ -55,9 +55,17 @@ type RHAFPortalCoreSpec struct {
 	MCP RHAFPortalCoreMCPSpec `json:"mcp"`
 
 	// WanakuConfig references a ConfigMap key with the Wanaku bootstrap YAML.
-	// The operator mounts it read-only and passes it to Core with --wanaku-config.
+	// The operator renders it with the Core defaults and mounts the result read-only.
 	// +optional
 	WanakuConfig *RHAFPortalCoreWanakuConfigSpec `json:"wanakuConfig,omitempty"`
+
+	// RhafConfig references a ConfigMap key with RHAF settings YAML.
+	// +optional
+	RhafConfig *RHAFPortalCoreConfigSource `json:"rhafConfig,omitempty"`
+
+	// ProductCatalog references a ConfigMap key with the product catalog.
+	// +optional
+	ProductCatalog *RHAFPortalCoreConfigSource `json:"productCatalog,omitempty"`
 
 	// PodSecurityContext is applied to the Core pod. Leave it empty on OpenShift,
 	// which assigns the UID and fsGroup. On other clusters, set fsGroup (for
@@ -140,6 +148,13 @@ type RHAFPortalCoreWanakuConfigSpec struct {
 	ConfigMapRef ConfigMapKeyReference `json:"configMapRef"`
 }
 
+// RHAFPortalCoreConfigSource selects a file in the installation namespace.
+type RHAFPortalCoreConfigSource struct {
+	// ConfigMapRef selects the ConfigMap key to use.
+	// +required
+	ConfigMapRef ConfigMapKeyReference `json:"configMapRef"`
+}
+
 // ConfigMapKeyReference selects a key of a ConfigMap in the same namespace.
 type ConfigMapKeyReference struct {
 	// Name is the ConfigMap name.
@@ -176,6 +191,14 @@ type RHAFPortalCoreStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
+	// ConfigRevision identifies the desired, validated configuration.
+	// +optional
+	ConfigRevision string `json:"configRevision,omitempty"`
+
+	// AppliedConfigRevision identifies the configuration served by the Ready Core workload.
+	// +optional
+	AppliedConfigRevision string `json:"appliedConfigRevision,omitempty"`
+
 	// Conditions report configuration validity, registration, freshness, upstream
 	// availability, presentation readiness, and (when configured) OLS state.
 	// +optional
@@ -201,7 +224,8 @@ const (
 // +kubebuilder:metadata:labels="app.kubernetes.io/part-of=rhaf-portal"
 // +kubebuilder:resource:scope=Cluster,shortName=rhafcore
 // +kubebuilder:subresource:status
-// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="PresentationReady")].status`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="CoreAvailable")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="CoreAvailable")].reason`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // RHAFPortalCore is the cluster-scoped installation resource for RHAF Portal Core.

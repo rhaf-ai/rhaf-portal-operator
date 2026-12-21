@@ -30,19 +30,19 @@ const (
 )
 
 const (
-	coreContainerName          = "core"
-	managementPortName         = "management"
-	mcpPortName                = "mcp"
-	dataVolumeName             = "data"
-	wanakuConfigVolumeName     = "wanaku-config"
-	tmpVolumeName              = "tmp"
-	tmpPath                    = "/tmp"
-	coreDataPath               = "/var/lib/rhaf-portal"
-	wanakuConfigDir            = "/etc/rhaf-portal/config"
-	wanakuConfigFile           = "wanaku.yaml"
-	wanakuConfigHashAnnotation = "rhaf.ai.redhat.com/wanaku-config-hash"
-	healthPath                 = "/healthz"
-	configFileMode             = int32(0o444)
+	coreContainerName            = "core"
+	managementPortName           = "management"
+	mcpPortName                  = "mcp"
+	dataVolumeName               = "data"
+	coreConfigVolumeName         = "configuration"
+	tmpVolumeName                = "tmp"
+	tmpPath                      = "/tmp"
+	coreDataPath                 = "/var/lib/rhaf-portal"
+	wanakuConfigDir              = "/etc/rhaf-portal/config"
+	wanakuConfigFile             = "wanaku.yaml"
+	coreConfigRevisionAnnotation = "rhaf.ai.redhat.com/config-revision"
+	healthPath                   = "/healthz"
+	configFileMode               = int32(0o444)
 )
 
 // Track the fields from the CR on the Deployment so a later reconcile can
@@ -115,28 +115,18 @@ func mcpPort(core *rhafv1alpha1.RHAFPortalCore) int32 {
 }
 
 func coreArgs(core *rhafv1alpha1.RHAFPortalCore) []string {
-	args := []string{
+	return []string{
 		fmt.Sprintf("--management-listen=0.0.0.0:%d", managementPort(core)),
 		fmt.Sprintf("--mcp-listen=0.0.0.0:%d", mcpPort(core)),
 		"--data-dir=" + coreDataPath,
+		"--wanaku-config=" + wanakuConfigDir + "/" + wanakuConfigFile,
+		"--rhaf-config=" + wanakuConfigDir + "/" + rhafConfigFile,
 	}
-	if core.Spec.WanakuConfig != nil {
-		args = append(args, "--wanaku-config="+wanakuConfigDir+"/"+wanakuConfigFile)
-	}
-
-	return args
-}
-
-// wanakuConfigHash returns a stable digest of the bootstrap configuration content.
-func wanakuConfigHash(content string) string {
-	sum := sha256.Sum256([]byte(content))
-
-	return hex.EncodeToString(sum[:])
 }
 
 // mutateDeployment sets the operator-managed fields of the Core Deployment in place.
 // Fields defaulted by the API server are preserved so repeated reconciles do not update.
-func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPortalCore, configHash string) {
+func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPortalCore, configuration coreConfiguration) {
 	deployment.Labels = labels.Merge(deployment.Labels, coreLabels(core))
 
 	if deployment.Spec.Selector == nil {
@@ -152,19 +142,12 @@ func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPort
 	template.Labels = applyPodMetadata(deployment, managedPodLabelsAnnotation, template.Labels, podLabels)
 	template.Annotations = applyPodMetadata(deployment, managedPodAnnotationsAnnotation, template.Annotations, core.Spec.PodAnnotations)
 	template.Labels = labels.Merge(template.Labels, coreLabels(core))
-	if core.Spec.WanakuConfig != nil {
-		if template.Annotations == nil {
-			template.Annotations = map[string]string{}
-		}
-		template.Annotations[wanakuConfigHashAnnotation] = configHash
-	} else {
-		delete(template.Annotations, wanakuConfigHashAnnotation)
-		if len(template.Annotations) == 0 {
-			template.Annotations = nil
-		}
+	if template.Annotations == nil {
+		template.Annotations = map[string]string{}
 	}
+	template.Annotations[coreConfigRevisionAnnotation] = configuration.Revision
 
-	template.Spec.Volumes = coreVolumes(core)
+	template.Spec.Volumes = coreVolumes(configuration)
 	// Core does not call the Kubernetes API.
 	template.Spec.AutomountServiceAccountToken = new(false)
 	template.Spec.SecurityContext = podSecurityContext(core)
@@ -176,8 +159,8 @@ func mutateDeployment(deployment *appsv1.Deployment, core *rhafv1alpha1.RHAFPort
 	}
 	container := &template.Spec.Containers[index]
 	mutateCoreContainer(container, core)
-	if len(core.Spec.Env) > 0 {
-		container.Env = coreEnvironment(core.Spec.Env)
+	if len(configuration.Env) > 0 {
+		container.Env = coreEnvironment(configuration.Env)
 		setDeploymentAnnotation(deployment, managedEnvAnnotation, "true")
 	} else if deployment.Annotations[managedEnvAnnotation] != "" {
 		container.Env = nil
@@ -263,28 +246,28 @@ func podSecurityContext(core *rhafv1alpha1.RHAFPortalCore) *corev1.PodSecurityCo
 	return security
 }
 
-func coreVolumes(core *rhafv1alpha1.RHAFPortalCore) []corev1.Volume {
-	volumes := []corev1.Volume{
+func coreVolumes(configuration coreConfiguration) []corev1.Volume {
+	items := make([]corev1.KeyToPath, 0, len(configuration.Files))
+	for _, file := range slices.Sorted(maps.Keys(configuration.Files)) {
+		items = append(items, corev1.KeyToPath{Key: file, Path: file})
+	}
+
+	return []corev1.Volume{
 		{
 			Name:                  dataVolumeName,
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: coreDataPVCName},
 		},
 		// The root filesystem is read-only; /tmp stays writable for runtime scratch files.
 		{Name: tmpVolumeName, EmptyDir: &corev1.EmptyDirVolumeSource{}},
-	}
-	if core.Spec.WanakuConfig != nil {
-		reference := core.Spec.WanakuConfig.ConfigMapRef
-		volumes = append(volumes, corev1.Volume{
-			Name: wanakuConfigVolumeName,
+		{
+			Name: coreConfigVolumeName,
 			ConfigMap: &corev1.ConfigMapVolumeSource{
-				Name:        reference.Name,
-				Items:       []corev1.KeyToPath{{Key: reference.Key, Path: wanakuConfigFile}},
+				Name:        configurationConfigMapName(configuration.Revision),
+				Items:       items,
 				DefaultMode: new(configFileMode),
 			},
-		})
+		},
 	}
-
-	return volumes
 }
 
 func mutateCoreContainer(container *corev1.Container, core *rhafv1alpha1.RHAFPortalCore) {
@@ -299,10 +282,7 @@ func mutateCoreContainer(container *corev1.Container, core *rhafv1alpha1.RHAFPor
 	container.VolumeMounts = []corev1.VolumeMount{
 		{Name: dataVolumeName, MountPath: coreDataPath},
 		{Name: tmpVolumeName, MountPath: tmpPath},
-	}
-	if core.Spec.WanakuConfig != nil {
-		container.VolumeMounts = append(container.VolumeMounts,
-			corev1.VolumeMount{Name: wanakuConfigVolumeName, MountPath: wanakuConfigDir, ReadOnly: true})
+		{Name: coreConfigVolumeName, MountPath: wanakuConfigDir, ReadOnly: true},
 	}
 
 	container.LivenessProbe = healthProbe(livenessFailureThreshold)

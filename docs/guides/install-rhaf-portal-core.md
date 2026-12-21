@@ -28,15 +28,51 @@ helm install rhaf-portal-operator charts/rhaf-portal-operator \
 > remove the previous operator release (including any custom-named Deployment)
 > and prune its resources and RHAF CRDs.
 
-## Configure Wanaku bootstrap configuration (optional)
+## Supply configuration inputs
 
-To supply a Wanaku bootstrap configuration to Core, create a ConfigMap in the
-release namespace before creating the `RHAFPortalCore` resource:
+Configuration inputs are optional. Create the ConfigMaps and credential Secrets
+in the operator's release namespace. This example uses `rhaf-system`. Each
+reference selects a key. The keys can be in one ConfigMap or in separate ConfigMaps.
 
-```bash
-kubectl create configmap wanaku --namespace rhaf-system \
-  --from-file=wanaku.yaml=/path/to/wanaku.yaml
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: portal-inputs
+  namespace: rhaf-system
+data:
+  rhaf.yaml: |
+    search:
+      max_results: 25
+  wanaku.yaml: |
+    bindings:
+      - id: inventory-token
+        forwardId: inventory
+        origin: https://inventory.example.org:443
+        mechanism:
+          type: bearer
+        secretRefs: ['env:INVENTORY_MCP_TOKEN']
+        allowedPurposes: [discovery, invocation]
+  catalog.json: |
+    {"products":[{"id":"inventory","displayName":"Inventory"}]}
 ```
+
+Replace the example upstream with your HTTPS MCP endpoint. Provision the
+`inventory-credentials` Secret with a `token` key in the release namespace.
+Use your normal Secret provisioning workflow. The binding's `env:` reference
+must map to a required `secretKeyRef` in `spec.env`.
+
+The operator renders separate `wanaku.yaml` and `rhaf.yaml` files in a
+versioned, operator-owned ConfigMap. It mounts the files read-only and passes
+them to Core at startup. When you select a catalog with `spec.productCatalog`,
+the operator mounts it alongside `rhaf.yaml` as `catalog.json` and sets
+`catalog.path` to that relative filename. Omit the `catalog` section from
+your RHAF settings input.
+When you omit `search.max_results`, Core uses `50`.
+
+The operator fills in omitted Wanaku settings with the baseline. The baseline
+uses `audit` mode, `allow` on no match or failure, and `basic` audit level.
+Payload capture is off and built-in redaction is on.
 
 ## Create the RHAFPortalCore resource
 
@@ -63,10 +99,24 @@ spec:
     ingress:
       hosts:
         - rhaf-mcp.192.168.39.162.nip.io
+  rhafConfig:            # optional
+    configMapRef:
+      name: portal-inputs
+      key: rhaf.yaml
   wanakuConfig:          # optional
     configMapRef:
-      name: wanaku
+      name: portal-inputs
       key: wanaku.yaml
+  productCatalog:        # optional
+    configMapRef:
+      name: portal-inputs
+      key: catalog.json
+  env:
+    - name: INVENTORY_MCP_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: inventory-credentials
+          key: token
 ```
 
 Apply the manifest:
@@ -82,9 +132,40 @@ The operator creates and manages these resources in its namespace:
 | Resource | Name | Purpose |
 |----------|------|---------|
 | Deployment | `rhaf-core` | One Core replica with the `Recreate` strategy. |
+| ConfigMap | Revision-specific | Read-only Core configuration and optional product catalog. |
 | PersistentVolumeClaim | `rhaf-core-data` | Core data at `/var/lib/rhaf-portal`. |
 | Service | `rhaf-core-management` | Service for management port (probes and lifecycle API). |
 | Service | `rhaf-core-mcp` | Service for MCP protocol port. |
+
+## Change configuration or rotate credentials
+
+Edit the input ConfigMap or rotate the referenced Secret key through your Secret
+provisioning workflow. The operator watches these inputs and replaces the Core
+pod when effective configuration or a Secret key referenced by `spec.env`
+changes. Metadata edits and changes to unused keys keep the current pod. Core uses a single
+replica, so a rollout briefly interrupts service and retains Core data.
+
+The operator gives managed binding references a versioned environment variable
+name so Core can detect a credential change after restart. Secret values enter
+Core through Kubernetes environment references. The binding and forward IDs
+stay the same. The rendered YAML reapplies managed binding definitions at
+startup, including after a direct binding API edit.
+
+If a required input is missing, the operator reports `ConfigValid=False`
+and keeps the current workload. `CoreAvailable` reports whether that workload
+is Ready. New or changed authenticated registrations wait for Core to load the
+expected configuration.
+
+Use an HTTPS test endpoint to verify rotation:
+
+1. Register the [authenticated endpoint](register-an-mcp-endpoint.md#declare-an-authenticated-mcp-endpoint).
+2. Record the Core pod UID and the forward identity.
+3. Edit an unused Secret key. Confirm the pod UID stays the same.
+4. Rotate the referenced token. Confirm the pod is replaced and the forward
+   identity and binding IDs stay the same.
+5. To verify recovery from a discovery denial, make the fixture return a
+   `401` or `403` for the old credential. Rotate the referenced token and
+   confirm discovery recovers.
 
 ## Configure ingress and TLS
 

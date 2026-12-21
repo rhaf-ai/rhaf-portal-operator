@@ -71,7 +71,6 @@ func TestMCPServerLifecycle(t *testing.T) {
 	}
 	configured := rhaf.ForwardRequest{
 		Name: name, Address: address, NamespaceBase: base, Labels: maps.Clone(owner),
-		CredentialBindings: rhaf.CredentialBindings{Discovery: "kafka-token", Invocation: "kafka-token"},
 	}
 	configured.Labels["rhaf.portal/product-id"] = "kafka"
 	stored := configured
@@ -160,7 +159,6 @@ func TestMCPServerLifecycle(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: "server-uid", Generation: 2},
 				Spec: rhafv1alpha1.RHAFMCPServerSpec{
 					Address: address, NamespaceBase: base, Labels: map[string]string{"rhaf.portal/product-id": "kafka"},
-					CredentialBindings: &rhafv1alpha1.CredentialBindings{Discovery: "kafka-token", Invocation: "kafka-token"},
 				},
 			}
 			core := testCore()
@@ -242,6 +240,130 @@ func TestMCPServerLifecycle(t *testing.T) {
 			if condition == nil || condition.Status != status || condition.Reason != tt.reason ||
 				condition.ObservedGeneration != server.Generation || server.Status.ObservedGeneration != server.Generation {
 				t.Fatalf("status = %+v, want Registered %s/%s at generation %d", server.Status, status, tt.reason, server.Generation)
+			}
+		})
+	}
+}
+
+func TestMCPServerChecksAppliedBindingsBeforeRegistration(t *testing.T) {
+	const (
+		namespace = "rhaf-system"
+		bindingID = "inventory-token"
+		forwardID = "inventory"
+	)
+	for _, tt := range []struct {
+		name       string
+		unapplied  bool
+		rotated    bool
+		undeclared bool
+		mismatched bool
+		existing   bool
+		wantReads  int
+		wantWrites int
+	}{
+		{name: "both purposes read the binding once", wantReads: 1, wantWrites: 1},
+		{name: "deployment still serves previous revision", unapplied: true},
+		{name: "secret changed before Core reconciled", rotated: true},
+		{name: "binding absent from source", undeclared: true},
+		{name: "Core still exposes previous binding definition", mismatched: true, wantReads: 1},
+		{name: "existing unchanged registration needs no binding read", existing: true, unapplied: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			core := testCore()
+			core.Spec.WanakuConfig = &rhafv1alpha1.RHAFPortalCoreWanakuConfigSpec{
+				ConfigMapRef: rhafv1alpha1.ConfigMapKeyReference{Name: "source", Key: "wanaku"},
+			}
+			core.Spec.Env = []corev1.EnvVar{{
+				Name: "INVENTORY_TOKEN",
+				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "credentials"},
+					Key:                  "token",
+				}},
+			}}
+			source := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: namespace},
+				Data: map[string]string{"wanaku": `bindings:
+- id: inventory-token
+  forwardId: inventory
+  origin: https://inventory.example.org
+  mechanism: {type: bearer}
+  secretRefs: [env:INVENTORY_TOKEN]
+  allowedPurposes: [discovery, invocation]
+`},
+			}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: namespace},
+				Data:       map[string][]byte{"token": []byte("fixture-token")},
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(coreTestScheme(t)).WithObjects(source, secret).Build()
+			resolver := &RHAFPortalCoreReconciler{Client: kubeClient, APIReader: kubeClient, WorkloadNamespace: namespace}
+			configuration, reason, message, err := resolver.resolveCoreConfiguration(t.Context(), core)
+			if err != nil || reason != "" {
+				t.Fatalf("resolve Core configuration: %s %s %v", reason, message, err)
+			}
+			core.Status.ConfigRevision = configuration.Revision
+			core.Status.AppliedConfigRevision = configuration.Revision
+			setCondition(core, rhafv1alpha1.ConditionConfigValid, metav1.ConditionTrue, reasonValid, "Core config is valid")
+			if tt.unapplied {
+				core.Status.AppliedConfigRevision = "previous"
+			}
+			if tt.rotated {
+				secret.Data["token"] = []byte("rotated-fixture-token")
+				if err := kubeClient.Update(t.Context(), secret); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mcpSrvForwardReq := rhaf.ForwardRequest{
+				Name: forwardID, Address: "https://inventory.example.org/mcp", NamespaceBase: forwardID,
+				Labels:             map[string]string{},
+				CredentialBindings: rhaf.CredentialBindings{Discovery: bindingID, Invocation: bindingID},
+			}
+			if tt.undeclared {
+				mcpSrvForwardReq.CredentialBindings.Invocation = "unknown"
+			}
+			live := configuration.Bindings[bindingID]
+			if tt.mismatched {
+				live.SecretRefs = []string{"env:OLD_REF"}
+			}
+			bindingResponse, err := json.Marshal(map[string]any{"data": live, "error": nil})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bindingReads, writes int
+			coreClient := rhaf.New("http://core.test", &http.Client{Transport: lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
+				status, body := 0, ""
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/api/rhaf/v1/forwards/"+forwardID:
+					if tt.existing {
+						status, body = http.StatusOK, forwardResponse(t, mcpSrvForwardReq, "active", "id")
+					} else {
+						status, body = http.StatusNotFound, `{"data":null,"error":"forward registration not found"}`
+					}
+				case req.Method == http.MethodGet && req.URL.Path == "/api/rhaf/v1/forwards":
+					status, body = http.StatusOK, `{"data":[],"error":null}`
+				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/bindings/"+bindingID:
+					bindingReads++
+					status, body = http.StatusOK, string(bindingResponse)
+				case req.Method == http.MethodPost && req.URL.Path == "/api/rhaf/v1/forwards":
+					writes++
+					status, body = http.StatusCreated, forwardResponse(t, mcpSrvForwardReq, "active", "id")
+				default:
+					t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})})
+			controller := &RHAFMCPServerReconciler{Client: kubeClient, APIReader: kubeClient, WorkloadNamespace: namespace}
+			got, message, err := reconcileForward(t.Context(), coreClient, mcpSrvForwardReq, func() (string, error) {
+				return controller.verifyRegistrationBindings(t.Context(), core, coreClient, mcpSrvForwardReq)
+			})
+			want := reasonWaitingForBindings
+			if tt.wantWrites > 0 || tt.existing {
+				want = reasonRegistered
+			}
+			if err != nil || got != want || bindingReads != tt.wantReads || writes != tt.wantWrites {
+				t.Fatalf("reason %s (%s), %d binding reads, %d writes, error %v, want %s, %d binding reads, %d writes",
+					got, message, bindingReads, writes, err, want, tt.wantReads, tt.wantWrites)
 			}
 		})
 	}

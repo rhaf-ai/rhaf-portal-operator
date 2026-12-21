@@ -9,15 +9,8 @@ rules:
   resources:
   - configmaps
   verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - persistentvolumeclaims
-  verbs:
   - create
+  - delete
   - get
   - list
   - watch
@@ -29,6 +22,16 @@ rules:
   - persistentvolumeclaims
   verbs:
   - patch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  - secrets
+  verbs:
+  - create
+  - get
+  - list
+  - watch
 - apiGroups:
   - ""
   resources:
