@@ -9,6 +9,14 @@ This document lists all Make targets provided by `Makefile`.
 | `make build` | Compiles `build/rhaf-portal-operator` and `build/rhaf-portal-cli`. |
 | `make run` | Runs the operator locally using current kubeconfig context. |
 | `make test` | Executes unit and integration tests and runs `go vet`. |
+| `make test-e2e-offline` | Tests Helm rendering and MCP response handling without a cluster. |
+| `make test-e2e` | Runs the [selected E2E profile](../guides/operator-e2e.md) against an explicit cluster context. |
+| `make test-e2e-minikube` | Runs the [Minikube suite](../guides/operator-e2e.md#minikube) with ingress-nginx. Set `E2E_CLEANUP=false` to retain resources. |
+| `make test-e2e-openshift` | Runs against an explicit [CRC or OpenShift context](../guides/operator-e2e.md#crc-and-remote-openshift). Cleanup defaults to `true`. |
+| `make test-e2e-kind` | Creates a [disposable kind cluster](../guides/operator-e2e.md#run-the-full-suite-on-kind), runs the full suite and cleans up. Defaults to Podman. |
+| `make test-e2e-kind-setup` | Creates an isolated kind cluster for repeated runs. |
+| `make test-e2e-kind-run` | Rebuilds and loads the operator and runs the selected profile on that cluster. |
+| `make test-e2e-kind-cleanup` | Deletes the test cluster and its dedicated kubeconfig. |
 | `make fmt` / `make goimport` | Formats Go source files using `goimports`. |
 | `make fmt-check` | Verifies that all Go source files are formatted. Fails if formatting is needed. |
 | `make lint` | Runs `golangci-lint` with rules defined in `.golangci.yml`. |
