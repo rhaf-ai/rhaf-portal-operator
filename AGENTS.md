@@ -75,8 +75,9 @@ Check for uncommitted generated changes after a build.
 - Run formatting, relevant tests, lint, and vulnerability checks before submission.
 - Report checks that could not run and their concrete blockers.
 
-Cluster and end-to-end test infrastructure is deferred. Do not imply a local build
-validates Kubernetes reconciliation or OpenShift deployment.
+Keep `make test` independent of a cluster. Use `make test-e2e-offline` for chart
+and protocol checks. Follow [the E2E guide](docs/guides/operator-e2e.md) for
+live tests on a dedicated test cluster. Report which profile and platform ran.
 
 ### Asynchronous Testing: Use `Eventually`, not `time.Sleep`
 

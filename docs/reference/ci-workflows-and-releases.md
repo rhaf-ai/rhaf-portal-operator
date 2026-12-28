@@ -7,6 +7,7 @@ for RHAF Portal Operator.
 
 | Workflow | Trigger | Description |
 |---|---|---|
+| `e2e` | Every pull request and manual dispatch | Runs Go tests, Helm lint and [offline E2E checks](../guides/operator-e2e.md#check-changes-without-a-cluster). |
 | `pr-build` | Pull requests | Runs Go build, tests, formatting checks, linting, vulnerability scan, and container builds. |
 | `main-build` | Pushes to `main` | Runs the same validation as `pr-build`, plus builds native Linux amd64 and arm64 images and pushes a multi-arch manifest. |
 | `lychee-links` | Pushes / PRs touching markdown | Verifies markdown link integrity and markdown linting rules. |

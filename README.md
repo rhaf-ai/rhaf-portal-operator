@@ -31,6 +31,7 @@ This project uses goal-oriented documentation organized by user tasks and topics
 
 ### Guides
 
+- [Run operator end-to-end tests](docs/guides/operator-e2e.md) — Run cluster-free checks or test the Helm release, Core and MCP endpoints on a cluster.
 - [Install and Configure RHAF Portal Core](docs/guides/install-rhaf-portal-core.md) — Helm installation, Wanaku bootstrap configuration, ingress, TLS, security settings, and namespace migration.
 - [Register an MCP Endpoint](docs/guides/register-an-mcp-endpoint.md) — Declare and manage MCP server endpoints with `RHAFMCPServer`, configure credential bindings, and track registration status.
 - [Verify the Lifecycle API with the CLI](docs/guides/verify-the-lifecycle-api-with-the-cli.md) — Use `rhaf-portal-cli` to test and inspect Core's forward lifecycle API.

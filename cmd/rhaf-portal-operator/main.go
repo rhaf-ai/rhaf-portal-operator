@@ -34,18 +34,18 @@ func main() {
 
 	namespace := os.Getenv("POD_NAMESPACE")
 	if namespace == "" {
-		printIfError(errors.New("POD_NAMESPACE must contain the operator pod namespace"))
+		must(errors.New("POD_NAMESPACE must contain the operator pod namespace"))
 	}
 
 	logger, err := newLogger(os.Getenv, os.Stderr)
-	printIfError(err)
+	must(err)
 	ctrl.SetLogger(logger)
 	scheme := runtime.NewScheme()
-	printIfError(clientgoscheme.AddToScheme(scheme))
-	printIfError(rhafv1alpha1.AddToScheme(scheme))
+	must(clientgoscheme.AddToScheme(scheme))
+	must(rhafv1alpha1.AddToScheme(scheme))
 
 	config, err := ctrl.GetConfig()
-	printIfError(err)
+	must(err)
 	workloadCache := cache.ByObject{Namespaces: map[string]cache.Config{namespace: {}}}
 	options := ctrl.Options{
 		Scheme:                     scheme,
@@ -65,16 +65,16 @@ func main() {
 		HealthProbeBindAddress: probeAddress,
 	}
 	manager, err := ctrl.NewManager(config, options)
-	printIfError(err)
+	must(err)
 
-	printIfError((&controllers.RHAFPortalCoreReconciler{
+	must((&controllers.RHAFPortalCoreReconciler{
 		Client: manager.GetClient(), APIReader: manager.GetAPIReader(), WorkloadNamespace: namespace,
 	}).SetupWithManager(manager))
-	printIfError((&controllers.RHAFMCPServerReconciler{
+	must((&controllers.RHAFMCPServerReconciler{
 		Client: manager.GetClient(), APIReader: manager.GetAPIReader(), WorkloadNamespace: namespace,
 	}).SetupWithManager(manager))
-	printIfError(manager.AddHealthzCheck("healthz", healthz.Ping))
-	printIfError(manager.AddReadyzCheck("leader", func(_ *http.Request) error {
+	must(manager.AddHealthzCheck("healthz", healthz.Ping))
+	must(manager.AddReadyzCheck("leader", func(_ *http.Request) error {
 		select {
 		case <-manager.Elected():
 			return nil
@@ -89,7 +89,7 @@ func main() {
 	}
 }
 
-func printIfError(err error) {
+func must(err error) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
