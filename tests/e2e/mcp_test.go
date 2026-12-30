@@ -6,44 +6,70 @@
 package e2e
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"fmt"
-	"io"
+	"encoding/pem"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	api "github.com/rhaf-ai/rhaf-portal-operator/api/v1alpha1"
 	"github.com/rhaf-ai/rhaf-portal-operator/internal/rhaf"
 	apps "k8s.io/api/apps/v1"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-type result struct {
-	ProtocolVersion string
-	Tools           []struct {
-		Name        string
-		InputSchema struct {
-			Properties struct{ Limit struct{ Maximum int } }
+// Import trust material through the Kubernetes API rather than the HTTPS endpoint under test.
+func (s *suite) loadIngressTrust(t *testing.T, ref string) {
+	t.Helper()
+	parts := strings.Split(ref, "/")
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
+		t.Fatal("E2E_INGRESS_TRUST_SOURCE must be namespace/type/name with type configmap or secret")
+	}
+	namespace, kind, name := parts[0], parts[1], parts[2]
+	var data []byte
+	switch kind {
+	case "configmap":
+		configMap := &v1.ConfigMap{}
+		if !s.get(t, namespace, name, configMap) {
+			t.Fatalf("ingress trust ConfigMap %s/%s was not found", namespace, name)
+		}
+		data = []byte(configMap.Data["ca.crt"])
+	case "secret":
+		secret := &v1.Secret{}
+		if !s.get(t, namespace, name, secret) {
+			t.Fatalf("ingress trust Secret %s/%s was not found", namespace, name)
+		}
+		data = secret.Data["ca.crt"]
+		if len(data) == 0 {
+			data = secret.Data[v1.TLSCertKey]
+		}
+	default:
+		t.Fatalf("unsupported ingress trust source type %q, want configmap or secret", kind)
+	}
+	var trust []byte
+	for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type == "CERTIFICATE" {
+			cert, err := x509.ParseCertificate(block.Bytes)
+			must(t, err)
+			trust = append(trust, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
 		}
 	}
-	Content []struct{ Text string }
-	IsError bool
-}
+	if len(trust) == 0 {
+		t.Fatalf("ingress trust source %s contains no public certificates", ref)
+	}
 
-type session struct {
-	suite   *suite
-	url, id string
-	client  *http.Client
-	next    int
+	s.caFile = filepath.Join(s.temp, "ingress-trust.crt")
+	must(t, os.WriteFile(s.caFile, trust, 0600))
 }
 
 func (s *suite) ingressClient(t *testing.T) *http.Client {
@@ -67,7 +93,8 @@ func newIngressClient(t *testing.T, target, caFile string) *http.Client {
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		must(t, err)
-		config.RootCAs = x509.NewCertPool()
+		config.RootCAs, err = x509.SystemCertPool()
+		must(t, err)
 		if !config.RootCAs.AppendCertsFromPEM(pem) {
 			t.Fatal("no certificates in ingress CA file")
 		}
@@ -101,106 +128,60 @@ func (s *suite) checkManagementIngress(t *testing.T, host string) {
 	})
 }
 
-func (s *suite) session(t *testing.T, base string) *session {
-	m := &session{suite: s, url: "https://" + s.host + "/" + base + "/mcp", client: s.ingressClient(t)}
-	params := map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]string{}, "clientInfo": map[string]string{"name": "operator-e2e", "version": "1"}}
-	if m.rpc(t, "initialize", params).ProtocolVersion != "2025-03-26" {
+const mcpProtocolVersion = "2025-03-26"
+
+func connectMCP(ctx context.Context, endpoint string, httpClient *http.Client) (*mcp.ClientSession, error) {
+	client := mcp.NewClient(&mcp.Implementation{Name: "operator-e2e", Version: "1"}, nil)
+	return client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: endpoint, HTTPClient: httpClient, DisableStandaloneSSE: true, MaxRetries: -1,
+	}, &mcp.ClientSessionOptions{ProtocolVersion: mcpProtocolVersion})
+}
+
+func (s *suite) session(t *testing.T, base string) *mcp.ClientSession {
+	t.Helper()
+	client := s.ingressClient(t)
+	endpoint := "https://" + s.host + "/" + base + "/mcp"
+	var session *mcp.ClientSession
+	s.poll(t, "MCP initialization at "+endpoint, func() bool {
+		ctx, cancel := context.WithTimeout(s.ctx, client.Timeout)
+		defer cancel()
+		var err error
+		session, err = connectMCP(ctx, endpoint, client)
+		if err != nil {
+			t.Log(err)
+		}
+		return err == nil
+	})
+	t.Cleanup(func() { _ = session.Close() })
+	if session.InitializeResult().ProtocolVersion != mcpProtocolVersion {
 		t.Fatal("protocol negotiation failed")
 	}
-	m.rpc(t, "notifications/initialized", nil)
-	return m
+	return session
 }
 
-func (m *session) rpc(t *testing.T, method string, params any) result {
+func (s *suite) call(t *testing.T, session *mcp.ClientSession, name string, args map[string]string) []string {
 	t.Helper()
-	req := map[string]any{"jsonrpc": "2.0", "method": method}
-	notification := method == "notifications/initialized"
-	if !notification {
-		m.next++
-		req["id"] = m.next
-	}
-	if params != nil {
-		req["params"] = params
-	}
-	data, err := json.Marshal(req)
+	result, err := session.CallTool(s.ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	must(t, err)
-	s := m.suite
-	var resp *http.Response
-	s.poll(t, "HTTPS "+method, func() bool {
-		post, err := http.NewRequestWithContext(s.ctx, http.MethodPost, m.url, bytes.NewReader(data))
-		must(t, err)
-		post.Header.Set("Content-Type", "application/json")
-		post.Header.Set("Accept", "application/json, text/event-stream")
-		post.Header.Set("MCP-Protocol-Version", "2025-03-26")
-		if m.id != "" {
-			post.Header.Set("Mcp-Session-Id", m.id)
-		}
-		resp, err = m.client.Do(post)
-		if err != nil {
-			if method == "initialize" {
-				return false
-			}
-			t.Fatalf("%s: %v", method, err)
-		}
-		if method == "initialize" && (resp.StatusCode == 404 || resp.StatusCode == 503 || resp.StatusCode == 502) {
-			resp.Body.Close()
-			return false
-		}
-		return true
-	})
-	defer resp.Body.Close()
-	if notification && resp.StatusCode == 202 {
-		return result{}
+	if result.IsError {
+		t.Fatalf("MCP tool %s returned an error", name)
 	}
-	if notification || resp.StatusCode != 200 {
-		t.Fatalf("%s: HTTP %d", method, resp.StatusCode)
-	}
-	if id := resp.Header.Get("Mcp-Session-Id"); id != "" {
-		m.id = id
-	}
-	body, err := io.ReadAll(resp.Body)
-	must(t, err)
-	r, err := parseResult(body, m.next)
-	if err != nil {
-		t.Fatalf("%s: %v", method, err)
-	}
-	return r
-}
-
-func parseResult(body []byte, id int) (result, error) {
-	var response struct {
-		ID     int
-		Result *result
-		Error  json.RawMessage
-	}
-	if !json.Valid(body) {
-		for _, line := range bytes.Split(body, []byte("\n")) {
-			if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-				var event struct{ ID int }
-				if json.Unmarshal(payload, &event) == nil && event.ID == id {
-					body = payload
-					break
-				}
-			}
+	var texts []string
+	for _, item := range result.Content {
+		if content, ok := item.(*mcp.TextContent); ok {
+			texts = append(texts, content.Text)
 		}
 	}
-	if json.Unmarshal(body, &response) != nil || response.ID != id || response.Result == nil || response.Result.IsError || len(response.Error) > 0 {
-		return result{}, fmt.Errorf("expected successful MCP response to request %d", id)
-	}
-	return *response.Result, nil
-}
-
-func (m *session) call(t *testing.T, name string, args map[string]string) result {
-	return m.rpc(t, "tools/call", map[string]any{"name": name, "arguments": args})
+	return texts
 }
 
 func (s *suite) exercise(t *testing.T, kind string) {
 	name := s.id + "-" + kind
-	spec := api.RHAFMCPServerSpec{NamespaceBase: name, Address: "http://plain." + s.fixtures + ".svc:8181/mcp", Labels: map[string]string{"rhaf.portal/collection-id": "internal"}}
+	spec := api.RHAFMCPServerSpec{NamespaceBase: name, Address: "http://" + quarkusFixture + "." + s.fixtures + ".svc:8181/mcp", Labels: map[string]string{"rhaf.portal/collection-id": "internal"}}
 	switch kind {
-	case "secured":
+	case securedFixture:
 		binding := s.id
-		spec.Address = "https://" + s.fixtureHost + ":8443/mcp"
+		spec.Address = "https://" + s.fixtureHostname(securedFixture) + "/mcp"
 		if s.borrowed {
 			name = os.Getenv("E2E_AUTH_FORWARD")
 			binding = os.Getenv("E2E_AUTH_BINDING")
@@ -214,7 +195,7 @@ func (s *suite) exercise(t *testing.T, kind string) {
 			s.verifyFixture(t, kind, true)
 		}
 		spec.CredentialBindings = &api.CredentialBindings{Discovery: binding, Invocation: binding}
-	case "camel":
+	case camelFixture:
 		spec.Address = "http://camel." + s.fixtures + ".svc:8779/mcp"
 		spec.Labels = map[string]string{"rhaf.portal/product-id": "fixture-camel-jolokia"}
 	}
@@ -262,19 +243,20 @@ func (s *suite) exercise(t *testing.T, kind string) {
 	m := s.session(t, spec.NamespaceBase+"-all")
 	tools := map[string]bool{}
 	s.poll(t, "tool discovery for "+kind, func() bool {
-		for _, tool := range m.rpc(t, "tools/list", nil).Tools {
+		for tool, err := range m.Tools(s.ctx, nil) {
+			must(t, err)
 			tools[tool.Name] = true
 		}
-		if kind == "camel" {
+		if kind == camelFixture {
 			return tools["listMBeans"] && tools["readMBeanAttribute"]
 		}
 		return tools["read_state"]
 	})
-	if kind == "camel" {
-		for _, item := range m.call(t, "listMBeans", map[string]string{}).Content {
-			if strings.HasPrefix(item.Text, "org.apache.camel:") && strings.Contains(item.Text, "type=routes") {
-				for _, state := range m.call(t, "readMBeanAttribute", map[string]string{"mbean": item.Text, "attribute": "State"}).Content {
-					if state.Text == "Started" {
+	if kind == camelFixture {
+		for _, item := range s.call(t, m, "listMBeans", map[string]string{}) {
+			if strings.HasPrefix(item, "org.apache.camel:") && strings.Contains(item, "type=routes") {
+				for _, state := range s.call(t, m, "readMBeanAttribute", map[string]string{"mbean": item, "attribute": "State"}) {
+					if state == "Started" {
 						return
 					}
 				}
@@ -282,18 +264,28 @@ func (s *suite) exercise(t *testing.T, kind string) {
 		}
 		t.Fatal("no Started Camel route")
 	}
-	response := m.call(t, "read_state", map[string]string{"target": s.id})
+	response := s.call(t, m, "read_state", map[string]string{"target": s.id})
 	var state struct{ Target string }
-	if len(response.Content) == 0 || json.Unmarshal([]byte(response.Content[0].Text), &state) != nil || state.Target != s.id {
+	if len(response) == 0 || json.Unmarshal([]byte(response[0]), &state) != nil || state.Target != s.id {
 		t.Fatal("unexpected read_state target")
 	}
-	if kind == "plain" || !s.borrowed {
+	if kind == quarkusFixture || !s.borrowed {
 		s.verifyFixture(t, kind, false)
 	}
-	if kind == "plain" && !s.borrowed {
+	if kind == quarkusFixture && !s.borrowed {
 		progressive := s.session(t, spec.NamespaceBase+"-progressive")
-		for _, tool := range progressive.rpc(t, "tools/list", nil).Tools {
-			if tool.Name == "search" && tool.InputSchema.Properties.Limit.Maximum == 25 {
+		for tool, err := range progressive.Tools(s.ctx, nil) {
+			must(t, err)
+			if tool.Name != "search" {
+				continue
+			}
+			var schema struct {
+				Properties struct{ Limit struct{ Maximum int } }
+			}
+			data, err := json.Marshal(tool.InputSchema)
+			must(t, err)
+			must(t, json.Unmarshal(data, &schema))
+			if schema.Properties.Limit.Maximum == 25 {
 				return
 			}
 		}
@@ -302,36 +294,35 @@ func (s *suite) exercise(t *testing.T, kind string) {
 }
 
 func (s *suite) verifyFixture(t *testing.T, kind string, anonymous bool) {
-	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	port := int32(8181)
-	protocol := "http://"
-	if kind == "secured" {
-		port = 8443
-		protocol = "https://"
-		pem, err := os.ReadFile(s.caFile)
-		must(t, err)
-		pool := x509.NewCertPool()
-		pool.AppendCertsFromPEM(pem)
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: s.fixtureHost, MinVersion: tls.VersionTLS12}}
-	}
-	addr := protocol + s.forward(t, s.fixtures, kind, port)
-	req, err := http.NewRequestWithContext(s.ctx, "GET", addr+"/control/state", nil)
-	must(t, err)
+	t.Helper()
 	if anonymous {
-		req, err = http.NewRequestWithContext(s.ctx, "POST", addr+"/mcp", strings.NewReader("{}"))
-		must(t, err)
-		req.Header.Set("Content-Type", "application/json")
-	} else if kind == "secured" {
+		client := s.ingressClient(t)
+		s.poll(t, "secured fixture HTTPS", func() bool {
+			req, err := http.NewRequestWithContext(s.ctx, http.MethodPost, "https://"+s.fixtureHostname(kind)+"/mcp", strings.NewReader("{}"))
+			must(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Log(err)
+				return false
+			}
+			defer resp.Body.Close()
+			return resp.StatusCode == http.StatusUnauthorized
+		})
+		return
+	}
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	addr := "http://" + s.forward(t, s.fixtures, kind, 8181)
+	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, addr+"/control/state", nil)
+	must(t, err)
+	if kind == securedFixture {
 		req.Header.Set("Authorization", "Bearer "+string(s.token))
 	}
 	resp, err := client.Do(req)
 	must(t, err)
 	defer resp.Body.Close()
-	if anonymous {
-		if resp.StatusCode != 401 {
-			t.Fatalf("expected 401, got %d", resp.StatusCode)
-		}
-		return
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fixture control state returned HTTP %d", resp.StatusCode)
 	}
 	var state struct {
 		Observations []struct{ Tool, Target, Outcome string }
@@ -358,8 +349,8 @@ func (s *suite) finalize(t *testing.T) {
 			t.Fatalf("registration %s survived its CR", server.Name)
 		}
 	}
-	for _, name := range []string{"plain", "secured", "camel"} {
-		if s.borrowed && name == "secured" {
+	for _, name := range []string{quarkusFixture, securedFixture, camelFixture} {
+		if s.borrowed && name == securedFixture {
 			continue
 		}
 		d := &apps.Deployment{}

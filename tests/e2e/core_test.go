@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -48,13 +49,16 @@ func (s *suite) readCore(t *testing.T) *api.RHAFPortalCore {
 func (s *suite) configure(t *testing.T) {
 	cores := &api.RHAFPortalCoreList{}
 	must(t, s.List(s.ctx, cores))
+	s.openshift = bytes.Contains(s.kubectl(t, s.ns, "api-versions"), []byte("config.openshift.io/"))
 	if len(cores.Items) > 0 {
 		if !s.existing || len(cores.Items) != 1 {
 			t.Fatal("ambiguous Core ownership")
 		}
 		s.borrowed = true
 		s.core = &cores.Items[0]
-
+		if s.profile == "full" {
+			s.loadConfiguredIngressTrust(t)
+		}
 		return
 	}
 	servers := &api.RHAFMCPServerList{}
@@ -68,27 +72,44 @@ func (s *suite) configure(t *testing.T) {
 		s.absent(t, s.ns, name, &v1.Service{})
 		s.absent(t, s.ns, name, &networking.Ingress{})
 	}
-	// The CR and TLS certificate need names before the Ingresses exist.
-	openshift := bytes.Contains(s.kubectl(t, s.ns, "api-versions"), []byte("config.openshift.io/"))
 	mcp, mgmt := "mcp."+s.id+".example.test", ""
-	if strings.HasPrefix(s.contextName, "kind-") && os.Getenv("E2E_INGRESS_SERVICE") == "traefik/traefik" {
-		mgmt = "mgmt." + s.id + ".example.test"
-	}
+	var secretName string
 	if s.profile == "full" {
-		if openshift && os.Getenv("E2E_IMAGE_REPOSITORY") == "" {
-			t.Fatal("set E2E_IMAGE_REPOSITORY for a new Core on OpenShift")
+		s.ingressDomain = s.fixtureIngressDomain(t)
+		mcp = s.fixtureHostname("mcp")
+		if strings.HasPrefix(s.contextName, "kind-") && os.Getenv("E2E_INGRESS_SERVICE") == "traefik/traefik" {
+			mgmt = s.fixtureHostname("mgmt")
 		}
-		s.prepareTLS(t, mcp, mgmt)
+		hosts := []string{mcp, s.fixtureHostname(quarkusFixture), s.fixtureHostname(securedFixture), s.fixtureHostname(camelFixture)}
+		if mgmt != "" {
+			hosts = append(hosts, mgmt)
+		}
+		if os.Getenv("E2E_TLS_CERT_FILE") != "" {
+			s.loadConfiguredIngressTrust(t)
+		}
+		s.configureIngressTLS(t, hosts)
+		secretName = s.ingressTLSSecret(t, s.ns)
+		if s.caFile != "" {
+			if s.openshift && os.Getenv("E2E_PORTAL_CORE_IMAGE") == "" {
+				t.Fatal("set E2E_PORTAL_CORE_IMAGE to publish Core with the private ingress CA")
+			}
+			ca, err := os.ReadFile(s.caFile)
+			must(t, err)
+			buildDir := t.TempDir()
+			must(t, os.WriteFile(filepath.Join(buildDir, "ca.crt"), ca, 0600))
+			s.coreImage = strings.TrimSpace(string(s.run(t, "../../scripts/e2e-core-image.sh", s.coreImage, buildDir)))
+			s.coreImage = option("E2E_PORTAL_CORE_PULL_IMAGE", s.coreImage)
+		}
 	}
 	ingress := func(host string) *api.RHAFPortalCoreIngressSpec {
 		i := &api.RHAFPortalCoreIngressSpec{Enabled: new(host != "")}
 		if host != "" {
 			i.Hosts = []string{host}
+			if secretName != "" {
+				i.TLS = &api.RHAFPortalCoreIngressTLSSpec{SecretName: &secretName}
+			}
 			if class := os.Getenv("E2E_INGRESS_CLASS"); class != "" {
 				i.ClassName = &class
-			}
-			if s.profile == "full" {
-				i.TLS = &api.RHAFPortalCoreIngressTLSSpec{SecretName: new(s.id + "-tls")}
 			}
 		}
 		return i
@@ -99,7 +120,7 @@ func (s *suite) configure(t *testing.T) {
 	spec.Storage.StorageClassName = os.Getenv("RHAF_STORAGE_CLASS")
 	spec.Management.Ingress = ingress(mgmt)
 	spec.MCP.Ingress = ingress(mcp)
-	if !openshift {
+	if !s.openshift {
 		spec.PodSecurityContext = &v1.PodSecurityContext{FSGroup: new(int64(1001))}
 	}
 	spec.WanakuConfig = &api.RHAFPortalCoreWanakuConfigSpec{ConfigMapRef: api.ConfigMapKeyReference{Name: s.id, Key: "wanaku.yaml"}}
@@ -145,12 +166,12 @@ audit:
 	if s.profile == "full" {
 		config += fmt.Sprintf(`bindings:
 - id: %s
-  forward_id: %s-secured
-  origin: https://%s:8443
+  forward_id: %s-%s
+  origin: https://%s
   mechanism: {type: bearer}
   secret_refs: ['env:INTERNAL_TEST_Q_MCP']
   allowed_purposes: [discovery, invocation]
-`, s.id, s.id, s.fixtureHost)
+`, s.id, s.id, securedFixture, s.fixtureHostname(securedFixture))
 	}
 	return config
 }
@@ -223,7 +244,11 @@ func (s *suite) route(t *testing.T, portName string, port int32, spec *api.RHAFP
 	if spec.ClassName != nil && (ing.Spec.IngressClassName == nil || *ing.Spec.IngressClassName != *spec.ClassName) {
 		t.Fatal("wrong ingress class")
 	}
-	if spec.TLS != nil && spec.TLS.SecretName != nil && ing.Spec.TLS[0].SecretName != *spec.TLS.SecretName {
+	if !s.borrowed && spec.TLS == nil && (ing.Spec.TLS[0].SecretName != "" || len(ing.Spec.TLS[0].Hosts) != 0) {
+		t.Fatal("expected the default ingress certificate")
+	}
+	if spec.TLS != nil && spec.TLS.SecretName != nil &&
+		(ing.Spec.TLS[0].SecretName != *spec.TLS.SecretName || !slices.Equal(ing.Spec.TLS[0].Hosts, spec.Hosts)) {
 		t.Fatal("wrong ingress TLS Secret")
 	}
 	for _, rule := range ing.Spec.Rules {
