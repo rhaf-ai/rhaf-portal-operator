@@ -71,9 +71,13 @@ test:
 	$(GO) vet ./...
 
 E2E_CLEANUP ?= true
-E2E_LIVE_TARGETS := test-e2e test-e2e-minikube test-e2e-openshift test-e2e-kind test-e2e-kind-setup test-e2e-kind-run
+E2E_BUILD_OPERATOR_IMAGE ?= true
+RHAF_PORTAL_TESTS_DIR ?=
+E2E_LIVE_TARGETS := test-e2e test-e2e-minikube test-e2e-openshift-local test-e2e-openshift test-e2e-kind test-e2e-kind-setup test-e2e-kind-run
 .PHONY: $(E2E_LIVE_TARGETS) test-e2e-offline
 $(E2E_LIVE_TARGETS): export E2E_CLEANUP := $(E2E_CLEANUP)
+$(E2E_LIVE_TARGETS): export E2E_BUILD_OPERATOR_IMAGE := $(E2E_BUILD_OPERATOR_IMAGE)
+$(E2E_LIVE_TARGETS): export RHAF_PORTAL_TESTS_DIR := $(RHAF_PORTAL_TESTS_DIR)
 $(E2E_LIVE_TARGETS): export CONTAINER_TOOL := $(CONTAINER_TOOL)
 $(E2E_LIVE_TARGETS): validate-e2e-cleanup
 
@@ -85,6 +89,7 @@ test-e2e-offline:
 	$(GO) test -tags=e2e -count=1 -run '^TestOffline' ./tests/e2e
 
 define run_e2e
+	case "$$RHAF_PORTAL_TESTS_DIR" in ""|/*) ;; *) export RHAF_PORTAL_TESTS_DIR="$$PWD/$$RHAF_PORTAL_TESTS_DIR" ;; esac; \
 	export INTERNAL_TEST_Q_MCP="$${INTERNAL_TEST_Q_MCP:-$$(openssl rand -hex 32)}"; \
 	$(GO) test -tags=e2e -count=1 -timeout=30m -run '^TestOperator$$' -v ./tests/e2e
 endef
@@ -96,23 +101,27 @@ test-e2e-minikube test-e2e-openshift: export E2E_PROFILE ?= full
 test-e2e-minikube test-e2e-openshift: export E2E_MODE ?= fresh
 
 test-e2e-minikube: export E2E_CONTEXT ?= $(or $(E2E_MINIKUBE_PROFILE),minikube)
-test-e2e-minikube: export E2E_INGRESS_CLASS ?= nginx
-test-e2e-minikube: export E2E_INGRESS_SERVICE ?= $(if $(E2E_INGRESS_IP),,ingress-nginx/ingress-nginx-controller)
-test-e2e-minikube: export RHAF_OPERATOR_IMAGE ?= localhost/rhaf-portal-operator:$(shell git rev-parse --short HEAD)
+test-e2e-minikube: export E2E_INGRESS_CLASS ?= traefik
+test-e2e-minikube: export E2E_INGRESS_SERVICE ?= $(if $(E2E_INGRESS_IP),,kube-system/traefik)
+test-e2e-minikube: export E2E_OPERATOR_IMAGE ?= localhost/rhaf-portal-operator:$(shell git rev-parse --short HEAD)
 test-e2e-minikube:
-	@if test "$$E2E_MODE" = fresh; then \
-		minikube -p "$${E2E_MINIKUBE_PROFILE:-$$E2E_CONTEXT}" image build -t "$$RHAF_OPERATOR_IMAGE" -f Containerfile .; \
+	@if test "$$E2E_MODE" = fresh && test "$$E2E_BUILD_OPERATOR_IMAGE" = true; then \
+		minikube -p "$${E2E_MINIKUBE_PROFILE:-$$E2E_CONTEXT}" image build -t "$$E2E_OPERATOR_IMAGE" -f Containerfile .; \
 	fi
 	@$(run_e2e)
 
+test-e2e-openshift-local:
+	@./scripts/e2e-crc.sh
+
 # Reuse the image published by image-openshift unless a candidate is supplied.
-test-e2e-openshift: export RHAF_OPERATOR_IMAGE ?= $(OPENSHIFT_BUILT_IMAGE)
+test-e2e-openshift: export E2E_OPERATOR_IMAGE ?= $(OPENSHIFT_BUILT_IMAGE)
 test-e2e-openshift: export OPENSHIFT_INTERNAL_REGISTRY := $(OPENSHIFT_INTERNAL_REGISTRY)
 test-e2e-openshift: export E2E_INGRESS_SERVICE ?= $(if $(E2E_INGRESS_IP),,openshift-ingress/router-default)
 test-e2e-openshift:
 	@test -n "$$E2E_CONTEXT" || { echo "Set E2E_CONTEXT to the OpenShift test context" >&2; exit 1; }
-	@if test "$$E2E_MODE" = fresh && test "$$E2E_PROFILE" = full && test -z "$$E2E_IMAGE_REPOSITORY"; then \
-		echo "Set E2E_IMAGE_REPOSITORY for the test Core image" >&2; exit 1; \
+	@if test "$$E2E_MODE" = fresh && test "$$E2E_PROFILE" = full && test -z "$$E2E_PORTAL_CORE_IMAGE" && \
+		{ test -z "$$E2E_TLS_CERT_FILE" || test -n "$$E2E_CA_FILE$$E2E_INGRESS_TRUST_SOURCE$$E2E_INGRESS_TLS_SECRET"; }; then \
+		echo "Set E2E_PORTAL_CORE_IMAGE for the test Core image" >&2; exit 1; \
 	fi
 	@$(run_e2e)
 
@@ -128,9 +137,10 @@ $(E2E_KIND_TARGETS): override export KUBECONFIG := $(LOCALBIN)/kind-$(CONTAINER_
 $(E2E_KIND_TARGETS): override export E2E_CONTEXT := kind-$(E2E_KIND_NAME)
 $(E2E_KIND_TARGETS): override export E2E_MODE := fresh
 $(E2E_KIND_TARGETS): export E2E_PROFILE ?= full
+$(E2E_KIND_TARGETS): export E2E_INGRESS_CLASS ?= traefik
 $(E2E_KIND_TARGETS): export E2E_INGRESS_SERVICE ?= traefik/traefik
-$(E2E_KIND_TARGETS): export RHAF_OPERATOR_IMAGE ?= localhost/rhaf-portal-operator:$(shell git rev-parse --short HEAD)
-$(E2E_KIND_TARGETS): override export E2E_IMAGE_REPOSITORY :=
+$(E2E_KIND_TARGETS): export E2E_OPERATOR_IMAGE ?= localhost/rhaf-portal-operator:$(shell git rev-parse --short HEAD)
+$(E2E_KIND_TARGETS): override export E2E_PORTAL_CORE_IMAGE :=
 
 test-e2e-kind: test-e2e-kind-setup
 	@if test "$$E2E_CLEANUP" = true; then \
@@ -144,10 +154,12 @@ test-e2e-kind-setup:
 
 test-e2e-kind-run:
 	@test -s "$$KUBECONFIG" || { echo "Run make test-e2e-kind-setup first." >&2; exit 1; }
-	$(MAKE) image-local HELM_IMAGE="$(RHAF_OPERATOR_IMAGE)"
-	@set -e; archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
-		$(CONTAINER_TOOL) save -o "$$archive" "$$RHAF_OPERATOR_IMAGE"; \
-		kind load image-archive --name "$(E2E_KIND_NAME)" "$$archive"
+	@set -e; if test "$$E2E_BUILD_OPERATOR_IMAGE" = true; then \
+		$(MAKE) image-local HELM_IMAGE="$$E2E_OPERATOR_IMAGE"; \
+		archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
+		$(CONTAINER_TOOL) save -o "$$archive" "$$E2E_OPERATOR_IMAGE"; \
+		kind load image-archive --name "$(E2E_KIND_NAME)" "$$archive"; \
+	fi
 	@if test "$$E2E_PROFILE" = full; then \
 		$(HELM) upgrade --install traefik traefik --repo https://traefik.github.io/charts \
 		--kube-context "$$E2E_CONTEXT" --version 43.3.1 --namespace traefik --create-namespace \

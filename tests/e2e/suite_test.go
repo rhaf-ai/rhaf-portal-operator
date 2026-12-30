@@ -36,20 +36,21 @@ import (
 
 type suite struct {
 	client.Client
-	ctx                                                 context.Context
-	contextName, profile, release, ns, id, fixtures     string
-	existing, borrowed, installed                       bool
-	timeout                                             time.Duration
-	operatorImage, coreImage, host, caFile, fixtureHost string
-	token                                               []byte
-	temp                                                string
-	core                                                *api.RHAFPortalCore
-	pod                                                 *v1.Pod
-	pvc                                                 *v1.PersistentVolumeClaim
-	crds                                                []*ext.CustomResourceDefinition
-	namespaces                                          []*v1.Namespace
-	inputs                                              []client.Object
-	servers                                             []*api.RHAFMCPServer
+	ctx                                                   context.Context
+	contextName, profile, release, ns, id, fixtures       string
+	existing, borrowed, installed, openshift              bool
+	timeout                                               time.Duration
+	operatorImage, coreImage, host, caFile, ingressDomain string
+	ingressTLS                                            map[string][]byte
+	token                                                 []byte
+	temp                                                  string
+	core                                                  *api.RHAFPortalCore
+	pod                                                   *v1.Pod
+	pvc                                                   *v1.PersistentVolumeClaim
+	crds                                                  []*ext.CustomResourceDefinition
+	namespaces                                            []*v1.Namespace
+	inputs                                                []client.Object
+	servers                                               []*api.RHAFMCPServer
 }
 
 func option(name, fallback string) string {
@@ -87,10 +88,10 @@ func TestOperator(t *testing.T) {
 		temp: t.TempDir(), ctx: t.Context(), profile: profile, existing: mode == "existing",
 		contextName: ctxName, timeout: timeout, id: id, fixtures: id + "-tools",
 		ns: os.Getenv("E2E_NAMESPACE"), release: option("E2E_RELEASE", operatorName),
-		operatorImage: os.Getenv("RHAF_OPERATOR_IMAGE"), coreImage: option("RHAF_CORE_IMAGE", coreBase),
+		operatorImage: os.Getenv("E2E_OPERATOR_IMAGE"), coreImage: option("RHAF_CORE_IMAGE", coreBase),
 		caFile: os.Getenv("E2E_CA_FILE"),
 	}
-	for _, key := range []string{"E2E_CA_FILE", "E2E_HELM_VALUES"} {
+	for _, key := range []string{"E2E_CA_FILE", "E2E_TLS_CERT_FILE", "E2E_TLS_KEY_FILE", "E2E_HELM_VALUES"} {
 		if path := os.Getenv(key); path != "" && !filepath.IsAbs(path) {
 			t.Fatalf("%s must be an absolute path", key)
 		}
@@ -111,7 +112,7 @@ func TestOperator(t *testing.T) {
 		t.Fatal("existing mode requires E2E_NAMESPACE")
 	}
 	if !s.existing && s.operatorImage == "" {
-		t.Fatal("fresh mode requires RHAF_OPERATOR_IMAGE")
+		t.Fatal("fresh mode requires E2E_OPERATOR_IMAGE")
 	}
 	if s.ns == "" {
 		s.ns = id
@@ -159,7 +160,7 @@ func TestOperator(t *testing.T) {
 	}
 	if profile == "full" {
 		add("Deploy MCP fixtures", s.deployFixtures)
-		for _, kind := range []string{"plain", "camel", "secured"} {
+		for _, kind := range []string{quarkusFixture, camelFixture, securedFixture} {
 			add(kind+" registration and HTTPS", func(t *testing.T) { s.exercise(t, kind) })
 		}
 	}
@@ -307,6 +308,25 @@ func (s *suite) diagnostics(t *testing.T) {
 				}
 				t.Logf("%s/%s %s ready=%t restarts=%d %s", ns, pod.Name, c.Name, c.Ready, c.RestartCount, reason)
 			}
+		}
+	}
+}
+
+func (s *suite) loadConfiguredIngressTrust(t *testing.T) {
+	t.Helper()
+	if s.caFile == "" {
+		ref := os.Getenv("E2E_INGRESS_TRUST_SOURCE")
+		if ref == "" {
+			if legacy := os.Getenv("E2E_INGRESS_TLS_SECRET"); legacy != "" {
+				namespace, name, ok := strings.Cut(legacy, "/")
+				if !ok || namespace == "" || name == "" || strings.Contains(name, "/") {
+					t.Fatal("E2E_INGRESS_TLS_SECRET must be namespace/name")
+				}
+				ref = namespace + "/secret/" + name
+			}
+		}
+		if ref != "" {
+			s.loadIngressTrust(t, ref)
 		}
 	}
 }
